@@ -4,8 +4,8 @@ import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED = "b2de1048d97b65b8257a179173544af9b2758d202f6b02bfa473fe1a17dba11a"
-PIN = "43df5b1f34bcd08d78a5dce4684c8b0a83aee212"
+EXPECTED = "e65f78fe7995e8b15f7da46ed385e645efa49ea843741c71c8628f79f716fdf6"
+PIN = "9e9bb40ca58f7401b91e69f080f95aa53d314f7e"
 
 def validate(root):
     source = root / ".github/workflows/extended-trusted.yml"
