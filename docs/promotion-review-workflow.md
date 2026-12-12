@@ -20,6 +20,29 @@ artifact. Current state and revision live in the queue. Every change requires a
 reviewer identity and the revision observed during inspection; a stale revision
 fails instead of overwriting a newer decision.
 
+## Start a review session
+
+Use the digest to see how much work is outstanding and which items need
+attention first. To focus on possible commitments, filter by `obligation`.
+
+```bash
+mpi --db ./mpi.db queue digest
+mpi --db ./mpi.db queue digest --type obligation --limit 5 --json
+mpi --db ./mpi.db queue inspect <artifact-id>
+```
+
+The counts cover every matching entry. The list shows up to 10 entries by
+default, with a configurable limit of 1–100. Rollback requests come first,
+followed by items marked for review, new candidates and deferred items.
+Within a group, the oldest queued item comes first, with the artifact ID
+breaking timestamp ties. A rollback request flags a repair for the operator.
+
+The digest reads an existing database without changing review state or
+exporting anything. It shows only IDs, revisions, types, states and queue
+times alongside the counts. Malformed legacy IDs appear as `<redacted>`.
+Inspect a valid ID for evidence and its current revision before making any
+decision.
+
 ## Legal Transitions
 
 | Current state | Allowed next states |
