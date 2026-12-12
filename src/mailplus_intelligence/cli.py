@@ -439,12 +439,15 @@ def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         LiveAdapterError, LiveAuthenticationError, LiveCursorInvalidated,
         LiveMetadataMalformed, fetch_batch, load_live_config, validate_page,
     )
-    from .sync import run_sync_batch
+    from .resume import apply_page, read_binding
 
     if args.cursor == "":
         raise ValueError("omit --cursor to start from the beginning")
     config = load_live_config()
-    cursor = args.cursor or ""
+    binding = read_binding(conn, config)
+    if args.resume and not binding.cursor:
+        raise ValueError("No bound IMAP checkpoint. Start a first sync without --resume.")
+    cursor = binding.cursor if args.resume else args.cursor or ""
     totals = dict(inserted=0, updated=0, unchanged=0, rejected=0, failed=0)
     pages = 0
     fetched_cursor = committed_cursor = None
@@ -455,6 +458,8 @@ def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
             validate_page(config, cursor, batch)
         except LiveAdapterError as exc:
             if args.max_pages == 1:
+                if binding.cursor and isinstance(exc, LiveCursorInvalidated):
+                    raise ValueError("Invalid cursor or changed UIDVALIDITY. Verify the cursor or reindex in a new --db.") from exc
                 raise  # Keep single-page errors on the existing CLI diagnostic path.
             stop_reason = {
                 LiveCursorInvalidated: "invalid_cursor",
@@ -465,7 +470,7 @@ def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
         fetched_cursor = batch.cursor
         try:
-            result = run_sync_batch(conn, batch, dry_run=args.dry_run)
+            result, binding = apply_page(conn, config, binding, batch, dry_run=args.dry_run)
         except sqlite3.Error:
             totals["failed"] += len(batch.messages)
             stop_reason = "batch_failed"
@@ -481,14 +486,14 @@ def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         cursor = result.cursor
         pages += 1
         if result.committed and args.db != ":memory:":
-            committed_cursor = cursor
+            committed_cursor = binding.cursor
         if len(batch.messages) < config.page_size:
             stop_reason = "exhausted"
             break
 
     success = stop_reason in {"exhausted", "page_limit"}
     payload = {
-        "source": f"imap:{config.mailbox}",
+        "source": "imap",
         "cursor": cursor if pages else None,
         "dry_run": args.dry_run,
         "success": success,
@@ -498,6 +503,8 @@ def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
         "fetched_cursor": fetched_cursor,
         "committed_cursor": committed_cursor,
     }
+    if stop_reason == "invalid_cursor":
+        payload["recovery"] = "Verify the cursor. If UIDVALIDITY changed, reindex in a new --db."
     print(json.dumps(payload, indent=2) if args.json else "sync " + " ".join(f"{k}={v}" for k, v in payload.items()))
     return 0 if success else 1
 
@@ -506,6 +513,10 @@ def cmd_sync(args: argparse.Namespace) -> int:
     from .scheduler import get_job_status, list_jobs
     from .sync import get_checkpoint
 
+    if args.sync_action == "run":
+        from .resume import verify_index
+
+        verify_index(args.db, resume=args.resume)
     if args.sync_action == "run" and args.dry_run:
         # Never create a file or migrate a persisted index during a preview.
         path = Path(args.db)
@@ -660,7 +671,9 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sya.add_parser("checkpoint", help="Show sync checkpoint for a source")
     sc.add_argument("--source", help="Source name (default: fixture-corpus)")
     sr = sya.add_parser("run", help="Run a credential-gated read-only IMAP metadata sync")
-    sr.add_argument("--cursor", help="Existing IMAP UIDVALIDITY/UID cursor")
+    start = sr.add_mutually_exclusive_group()
+    start.add_argument("--cursor", help="Existing IMAP UIDVALIDITY/UID cursor")
+    start.add_argument("--resume", action="store_true", help="Continue from this mailbox's bound checkpoint")
     sr.add_argument(
         "--max-pages", type=int, choices=range(1, 11), default=1,
         help="Stop after this many IMAP pages (default: 1)",
