@@ -339,6 +339,51 @@ def cmd_queue(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_commitments(args: argparse.Namespace) -> int:
+    from datetime import datetime, timezone
+    from .commitments import history, list_commitments, record_action
+    from .sqlite import connect_sqlite
+
+    path = Path(args.db)
+    if not path.is_file():
+        raise ValueError("commitments requires an existing index via --db")
+    action = args.task_action
+    try:
+        if action in {"list", "history"}:
+            with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                if action == "history":
+                    rows = history(conn, args.artifact_id)
+                else:
+                    instant = datetime.fromisoformat(args.as_of) if args.as_of else datetime.now(timezone.utc)
+                    rows = list_commitments(conn, as_of=instant)
+                    if args.bucket:
+                        rows = [r for r in rows if r["bucket"] == args.bucket]
+        else:
+            with contextlib.closing(connect_sqlite(path)) as conn:
+                rows = [record_action(
+                    conn, args.artifact_id, action, expected_revision=args.expected_revision,
+                    source_revision=getattr(args, "source_revision", None),
+                    owner=getattr(args, "owner", None), due_date=getattr(args, "due", None),
+                    until_date=getattr(args, "until", None),
+                )]
+    except sqlite3.DatabaseError:
+        _emit_error(args, "commitment operation failed, check the local review database")
+        return 2
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("No matching commitments.")
+    else:
+        for row in rows:
+            print(f"[{row.get('bucket', row['action'])}] {row['artifact_id']} r{row['revision']} "
+                  f"owner={row['owner']} due={row['due_date'] or 'undated'} "
+                  f"until={row['until_date'] or '-'} at={row['occurred_at']}")
+            print(f"  mpi queue inspect {row['artifact_id']} (source r{row['source_revision']})")
+    return 0
+
+
 # ── export ────────────────────────────────────────────────────────────────────
 
 def cmd_export(args: argparse.Namespace) -> int:
@@ -579,6 +624,25 @@ def build_parser() -> argparse.ArgumentParser:
     cc.add_argument("--expected-revision", type=int, required=True)
     cc.add_argument("--notes")
 
+    from .commitments import BUCKETS
+
+    tasks = sub.add_parser("commitments", help="Track confirmed local obligations")
+    actions = tasks.add_subparsers(dest="task_action", required=True)
+    worklist = actions.add_parser("list")
+    worklist.add_argument("--as-of", help="ISO timestamp with UTC offset")
+    worklist.add_argument("--bucket", choices=BUCKETS)
+    actions.add_parser("history").add_argument("artifact_id")
+    for name in ("confirm", "complete", "defer", "dismiss", "reopen"):
+        task = actions.add_parser(name)
+        task.add_argument("artifact_id")
+        task.add_argument("--expected-revision", type=int, required=name != "confirm", default=0)
+        if name == "confirm":
+            task.add_argument("--owner", required=True)
+            task.add_argument("--source-revision", type=int, required=True)
+            task.add_argument("--due", help="Confirmed due date in YYYY-MM-DD format")
+        elif name == "defer":
+            task.add_argument("--until", required=True, help="Future date in YYYY-MM-DD format")
+
     # export
     ep = sub.add_parser("export", help="Dry-run export of approved candidates")
     ep.add_argument("--output", default="./export-artifacts", help="Output directory")
@@ -645,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_history(args)
         elif args.command == "thread":
             return cmd_thread(args)
+        elif args.command == "commitments":
+            return cmd_commitments(args)
         elif args.command == "queue":
             return cmd_queue(args)
         elif args.command == "export":
