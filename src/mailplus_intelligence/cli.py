@@ -612,6 +612,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fixture corpus directory",
     )
 
+    rules = sub.add_parser("rules", help="Preview a local classification ruleset")
+    rp = rules.add_subparsers(dest="rules_action", required=True).add_parser("preview")
+    rp.add_argument("--file", required=True)
+    rp.add_argument("--folder", help="Exact folder path")
+    rp.add_argument("--limit", type=int, default=10, help="Sample size (1–100)")
+
     # sync
     syp = sub.add_parser("sync", help="Sync job status and checkpoint inspection")
     sya = syp.add_subparsers(dest="sync_action")
@@ -659,6 +665,27 @@ def main(argv: list[str] | None = None) -> int:
     _warn_if_ephemeral_db(args)
 
     try:
+        if args.command == "seed" or (args.command == "sync" and args.sync_action == "run"):
+            from .rules import active_rules
+
+            active_rules()  # Validate before database bootstrap or any live call.
+        if args.command == "rules":
+            from .rules import preview
+
+            try:
+                report = preview(args.db, args.file, args.folder, args.limit)
+            except sqlite3.DatabaseError:
+                _emit_error(args, "rules preview requires an existing readable mail index")
+                return 2
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Messages: {report['total']}  Eligibility changes: {report['eligibility_changes']}")
+                for row in report["transitions"]:
+                    print(f"{row['old']} -> {row['new']}: {row['count']}")
+                for row in report["sample"]:
+                    print(f"{row['reference']}  {row['rule']}")
+            return 0
         if args.command == "search":
             return cmd_search(args)
         elif args.command == "history":
