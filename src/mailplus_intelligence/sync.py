@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .conversations import apply_conversations, plan_conversations
 from .index_writer import WriteResult, write_index_records
 from .ingest import IngestDecision, prepare_ingest
 
@@ -88,6 +89,7 @@ def run_sync_batch(
     advancement share one transaction and are rolled back together on failure.
     """
     prepared = prepare_ingest(list(batch.messages))
+    prepared, assignments = plan_conversations(connection, prepared)
     planned = write_index_records(connection, prepared.records, dry_run=True)
     rejections = tuple(
         SyncRejection(
@@ -136,6 +138,7 @@ def run_sync_batch(
             )
 
         _persist_ingest_decisions(connection, prepared.decisions)
+        apply_conversations(connection, assignments)
         _record_locator_history(connection, prepared.records)
         _update_checkpoint(connection, batch.source_name, batch.cursor)
     except Exception as exc:

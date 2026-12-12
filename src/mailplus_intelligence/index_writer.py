@@ -760,8 +760,10 @@ def search_messages(
         clauses.append("m.sent_at <= ?")
         params.append(date_to)
     if thread_key:
+        from .conversations import resolve_reviewed_key
+
         clauses.append("t.thread_key = ?")
-        params.append(thread_key)
+        params.append(resolve_reviewed_key(connection, thread_key))
     if cursor:
         try:
             cursor_sent_at, cursor_locator = cursor.split("|", 1)
