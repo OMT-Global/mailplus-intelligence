@@ -7,6 +7,7 @@ from typing import Any
 
 from .classifier import classify_metadata
 from .mapper import IndexRecord, MapperResult, map_fixture_messages
+from .rules import active_rules, match_rule
 from .suppression import classify_noise_suppression
 from .threading import ReconstructedThread, reconstruct_fixture_threads
 
@@ -23,6 +24,7 @@ class IngestDecision:
     suppression_action: str
     extraction_eligible: bool
     reason_codes: tuple[str, ...]
+    personal_rule: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ def prepare_ingest(messages: tuple[dict[str, Any], ...] | list[dict[str, Any]]) 
     suppression decision always prevents automatic extraction.
     """
 
+    rules = active_rules()
     source_messages = tuple(messages)
     mapper = map_fixture_messages(source_messages)
     raw_by_fixture_id = {
@@ -94,6 +97,7 @@ def prepare_ingest(messages: tuple[dict[str, Any], ...] | list[dict[str, Any]]) 
                 suppression_action=suppression.action,
                 extraction_eligible=eligible,
                 reason_codes=reason_codes,
+                personal_rule=match_rule(rules, normalized.sender, normalized.labels, lane, suppression.action),
             )
         )
 

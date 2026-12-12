@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from .classifier import LANE_RULES
 from .mapper import AttachmentRecord
+from .rules import RULE_CODE
 
 if TYPE_CHECKING:
     from .mapper import IndexRecord
@@ -729,7 +730,7 @@ def _pop_ingest_decision(row: dict) -> dict | None:
         decision["lane"] = "unknown"
     decision["extraction_eligible"] = bool(decision["extraction_eligible"])
     codes = decision["reason_codes"].split(",", len(_REASON_CODES))
-    decision["reason_codes"] = sorted(_REASON_CODES.intersection(codes))
+    decision["reason_codes"] = sorted({code for code in codes if code in _REASON_CODES or RULE_CODE.fullmatch(code)})
     return decision
 
 

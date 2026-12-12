@@ -13,6 +13,7 @@ from typing import Any
 
 from .index_writer import WriteResult, write_index_records
 from .ingest import IngestDecision, prepare_ingest
+from .rules import RULE_CODE
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,20 @@ def _persist_ingest_decisions(
     """Persist the one decision that downstream extraction must consume."""
 
     for decision in decisions:
+        lane, eligible, codes = decision.lane, decision.extraction_eligible, decision.reason_codes
+        # Only the first ingest can introduce a personal rule. Preserve its
+        # version on replay unless the underlying classification has changed.
+        old = connection.execute(
+            "SELECT lane, reason_codes FROM ingest_decisions WHERE locator_export_id = ?",
+            (decision.locator_export_id,),
+        ).fetchone()
+        if old is None and decision.personal_rule:
+            lane, code = decision.personal_rule
+            eligible, codes = True, (*codes, code)
+        elif old and decision.suppression_action == "allow":
+            prior = old[1].split(",")
+            if RULE_CODE.fullmatch(prior[-1]) and tuple(prior[:-1]) == codes:
+                lane, eligible, codes = old[0], True, prior
         connection.execute(
             """
             INSERT INTO ingest_decisions (
@@ -256,11 +271,11 @@ def _persist_ingest_decisions(
             (
                 decision.locator_export_id,
                 decision.thread_key,
-                decision.lane,
+                lane,
                 decision.confidence,
                 decision.suppression_action,
-                int(decision.extraction_eligible),
-                ",".join(decision.reason_codes),
+                int(eligible),
+                ",".join(codes),
             ),
         )
 
