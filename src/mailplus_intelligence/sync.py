@@ -79,6 +79,7 @@ def run_sync_batch(
     batch: SyncBatch,
     *,
     dry_run: bool = False,
+    commit: bool = True,
 ) -> SyncResult:
     """Process one sync batch against the index.
 
@@ -86,9 +87,12 @@ def run_sync_batch(
     documented idempotency identity is ``locator_export_id``; matching metadata
     is unchanged and drifted metadata is updated. Applied data and checkpoint
     advancement share one transaction and are rolled back together on failure.
+    With commit=False the caller owns an existing outer transaction.
     """
     prepared = prepare_ingest(list(batch.messages))
     planned = write_index_records(connection, prepared.records, dry_run=True)
+    if not commit and not connection.in_transaction:
+        raise ValueError("an outer transaction is required for commit=False")
     rejections = tuple(
         SyncRejection(
             source_name=batch.source_name,
@@ -123,7 +127,8 @@ def run_sync_batch(
         )
         if write_result.failed:
             _rollback_savepoint(connection, savepoint)
-            connection.commit()
+            if commit:
+                connection.commit()
             return _sync_result(
                 batch,
                 write_result,
@@ -140,7 +145,8 @@ def run_sync_batch(
         _update_checkpoint(connection, batch.source_name, batch.cursor)
     except Exception as exc:
         _rollback_savepoint(connection, savepoint)
-        connection.commit()
+        if commit:
+            connection.commit()
         return _sync_result(
             batch,
             write_result,
@@ -154,7 +160,8 @@ def run_sync_batch(
         )
 
     connection.execute(f"RELEASE SAVEPOINT {savepoint}")
-    connection.commit()
+    if commit:
+        connection.commit()
     return _sync_result(
         batch,
         write_result,
@@ -162,8 +169,8 @@ def run_sync_batch(
         rejections=rejections,
         success=True,
         dry_run=False,
-        committed=True,
-        checkpoint_advanced=True,
+        committed=commit,
+        checkpoint_advanced=commit,
     )
 
 
