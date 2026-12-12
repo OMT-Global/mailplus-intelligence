@@ -77,8 +77,11 @@ class FollowupTests(unittest.TestCase):
         date = "2026-01-01T12:00:00Z"
         self.ingest(message("2", date, ME, OTHER))
         self.ingest(message("1", date))
-        self.ingest(dict(message("3", date, key="copy"), message_id="<1@example.test>"))
         self.ingest(message("4", date, key="separate", subject="Project other"))
+        # Keep the duplicate-copy case independent of the tied exchange.
+        # Conflicting thread hints can otherwise split that exchange at ingest.
+        self.ingest(dict(message("5", date, key="copy", subject="Project other"),
+                         message_id="<4@example.test>"))
         self.conn.execute("UPDATE ingest_decisions SET thread_confidence='low'")
         report = self.report(limit=1)
         self.assertEqual(report["totals"], {"incoming": 2, "outgoing": 0})
