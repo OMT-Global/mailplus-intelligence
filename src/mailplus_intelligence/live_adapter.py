@@ -93,11 +93,35 @@ def load_live_config(environ: dict[str, str] | None = None) -> LiveAdapterConfig
 def _parse_cursor(cursor: str) -> tuple[str | None, int]:
     if not cursor:
         return None, 0
-    try:
-        uidvalidity, uid = cursor.split(";uid:", 1)
-        return uidvalidity.removeprefix("uidvalidity:"), int(uid)
-    except (ValueError, TypeError) as exc:
-        raise LiveCursorInvalidated("saved IMAP cursor is malformed; restart metadata sync explicitly") from exc
+    match = re.fullmatch(r"uidvalidity:([1-9][0-9]{0,9});uid:(0|[1-9][0-9]{0,9})", cursor)
+    if not match or max(map(int, match.groups())) > 0xFFFFFFFF:
+        raise LiveCursorInvalidated("saved IMAP cursor is malformed; restart metadata sync explicitly")
+    return match[1], int(match[2])
+
+
+def validate_page(config: LiveAdapterConfig, cursor: str, batch: SyncBatch) -> None:
+    """Check mailbox identity and forward progress before committing a page."""
+
+    previous_validity, previous_uid = _parse_cursor(cursor)
+    validity, uid = _parse_cursor(batch.cursor)
+    if (
+        batch.source_name != f"imap:{config.mailbox}"
+        or not validity
+        or (previous_validity and previous_validity != validity)
+        or len(batch.messages) > config.page_size
+    ):
+        raise LiveCursorInvalidated("IMAP page does not match the requested mailbox or cursor")
+    for message in batch.messages:
+        locator = message.get("locator") or {}
+        current_uid = locator.get("uid")
+        if not isinstance(current_uid, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", current_uid):
+            raise LiveMetadataMalformed("IMAP page has an invalid message UID")
+        current_uid = int(current_uid)
+        if current_uid <= previous_uid:
+            raise LiveCursorInvalidated("IMAP page did not advance")
+        previous_uid = current_uid
+    if uid != previous_uid:
+        raise LiveCursorInvalidated("IMAP cursor does not match the last fetched UID")
 
 
 def _fetch_flags(metadata: bytes | str) -> list[str]:
@@ -176,6 +200,9 @@ def fetch_batch(config: LiveAdapterConfig, cursor: str = "", *, client_factory: 
         raise LiveAuthenticationError("IMAP authentication or command failed") from exc
     except (OSError, socket.timeout) as exc:
         raise LiveBackendUnavailable("IMAP backend is unreachable") from exc
+    except (ValueError, TypeError, IndexError, OverflowError, AttributeError) as exc:
+        # Header and protocol parsers may include raw server data in errors.
+        raise LiveMetadataMalformed("IMAP server returned malformed metadata") from exc
     finally:
         if client is not None:
             try:

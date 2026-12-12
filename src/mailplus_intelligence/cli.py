@@ -434,11 +434,88 @@ def cmd_seed(args: argparse.Namespace) -> int:
 # ── sync ─────────────────────────────────────────────────────────────────────
 
 
+def _run_live_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
+    from .live_adapter import (
+        LiveAdapterError, LiveAuthenticationError, LiveCursorInvalidated,
+        LiveMetadataMalformed, fetch_batch, load_live_config, validate_page,
+    )
+    from .sync import run_sync_batch
+
+    if args.cursor == "":
+        raise ValueError("omit --cursor to start from the beginning")
+    config = load_live_config()
+    cursor = args.cursor or ""
+    totals = dict(inserted=0, updated=0, unchanged=0, rejected=0, failed=0)
+    pages = 0
+    fetched_cursor = committed_cursor = None
+    stop_reason = "page_limit"
+    for _ in range(args.max_pages):
+        try:
+            batch = fetch_batch(config, cursor=cursor)
+            validate_page(config, cursor, batch)
+        except LiveAdapterError as exc:
+            if args.max_pages == 1:
+                raise  # Keep single-page errors on the existing CLI diagnostic path.
+            stop_reason = {
+                LiveCursorInvalidated: "invalid_cursor",
+                LiveAuthenticationError: "authentication_failed",
+                LiveMetadataMalformed: "malformed_metadata",
+            }.get(type(exc), "fetch_failed")
+            break
+
+        fetched_cursor = batch.cursor
+        try:
+            result = run_sync_batch(conn, batch, dry_run=args.dry_run)
+        except sqlite3.Error:
+            totals["failed"] += len(batch.messages)
+            stop_reason = "batch_failed"
+            break
+        if not result.success:
+            # The whole page rolled back, even records that passed validation.
+            totals["rejected"] += result.rejected
+            totals["failed"] += len(batch.messages) - result.rejected
+            stop_reason = "batch_failed"
+            break
+        for field in totals:
+            totals[field] += getattr(result, field)
+        cursor = result.cursor
+        pages += 1
+        if result.committed and args.db != ":memory:":
+            committed_cursor = cursor
+        if len(batch.messages) < config.page_size:
+            stop_reason = "exhausted"
+            break
+
+    success = stop_reason in {"exhausted", "page_limit"}
+    payload = {
+        "source": f"imap:{config.mailbox}",
+        "cursor": cursor if pages else None,
+        "dry_run": args.dry_run,
+        "success": success,
+        **totals,
+        "pages": pages,
+        "stop_reason": stop_reason,
+        "fetched_cursor": fetched_cursor,
+        "committed_cursor": committed_cursor,
+    }
+    print(json.dumps(payload, indent=2) if args.json else "sync " + " ".join(f"{k}={v}" for k, v in payload.items()))
+    return 0 if success else 1
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     from .scheduler import get_job_status, list_jobs
-    from .sync import get_checkpoint, run_sync_batch
+    from .sync import get_checkpoint
 
-    conn = _setup_db(args.db)
+    if args.sync_action == "run" and args.dry_run:
+        # Never create a file or migrate a persisted index during a preview.
+        path = Path(args.db)
+        if args.db == ":memory:" or not path.exists():
+            conn = _setup_db(":memory:")
+        else:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+    else:
+        conn = _setup_db(args.db)
     try:
         if args.sync_action == "status":
             if args.job:
@@ -474,24 +551,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 print(f"last attempt:   {cp.get('last_attempt_at') or 'never'}")
                 print(f"last success:   {cp.get('last_success_at') or 'never'}")
         elif args.sync_action == "run":
-            from .live_adapter import fetch_batch, load_live_config
-
-            config = load_live_config()
-            batch = fetch_batch(config, cursor=args.cursor or "")
-            result = run_sync_batch(conn, batch, dry_run=args.dry_run)
-            payload = {
-                "source": result.source_name,
-                "cursor": result.cursor,
-                "dry_run": result.dry_run,
-                "success": result.success,
-                "inserted": result.inserted,
-                "updated": result.updated,
-                "unchanged": result.unchanged,
-                "rejected": result.rejected,
-                "failed": result.failed,
-            }
-            print(json.dumps(payload, indent=2) if args.json else "sync " + " ".join(f"{key}={value}" for key, value in payload.items()))
-            return 0 if result.success else 1
+            return _run_live_sync(conn, args)
         else:
             _emit_error(args, "Usage: mpi sync {status|checkpoint|run}")
             return 1
@@ -601,6 +661,10 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--source", help="Source name (default: fixture-corpus)")
     sr = sya.add_parser("run", help="Run a credential-gated read-only IMAP metadata sync")
     sr.add_argument("--cursor", help="Existing IMAP UIDVALIDITY/UID cursor")
+    sr.add_argument(
+        "--max-pages", type=int, choices=range(1, 11), default=1,
+        help="Stop after this many IMAP pages (default: 1)",
+    )
     sr.add_argument("--dry-run", action="store_true", help="Fetch and validate without writing the index or checkpoint")
 
     # doctor
