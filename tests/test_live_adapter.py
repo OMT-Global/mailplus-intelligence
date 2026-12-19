@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+from mailplus_intelligence.cli import main
 from mailplus_intelligence.live_adapter import (
     LiveAuthenticationError,
     LiveBackendUnavailable,
@@ -298,6 +304,131 @@ class LiveAdapterRecoveryTests(unittest.TestCase):
         self.assertEqual(fake.fetch_arguments, [])
         self.assertEqual(get_checkpoint(self.conn, initial.source_name)["cursor"], initial.cursor)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+
+
+class BoundedSyncCLITests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = str(Path(directory.name) / "sync.db")
+        self.conn = connect_sqlite(self.path)
+        self.addCleanup(self.conn.close)
+        apply_all_migrations(self.conn)
+        self.config = LiveAdapterConfig("imap.example.test", "user@example.test", "synthetic", page_size=2)
+
+    def sync(self, clients, *args, rc=0, as_json=True):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = ["sync", "run", "--db", self.path, *args]
+        if as_json:
+            argv.append("--json")
+        with (
+            mock.patch("mailplus_intelligence.live_adapter.load_live_config", return_value=self.config),
+            mock.patch("imaplib.IMAP4_SSL", side_effect=clients) as factory,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(argv), rc, stderr.getvalue())
+        self.assertEqual(factory.call_count, len(clients))
+        self.assertTrue(all(c.logged_out and c.readonly for c in clients))
+        self.assertNotIn("synthetic", stdout.getvalue() + stderr.getvalue())
+        return json.loads(stdout.getvalue() or stderr.getvalue()) if as_json else stdout.getvalue()
+
+    def assert_checkpoint(self, uid, count):
+        self.assertEqual(get_checkpoint(self.conn, "imap:INBOX")["cursor"], f"uidvalidity:42;uid:{uid}")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], count)
+
+    def test_default_one_page_and_explicit_resume_until_short_page(self):
+        uids = [3, 4, 6, 9, 13]
+        initial = self.sync([RangeSearchIMAP(uids)])
+        self.assertEqual(initial["stop_reason"], "page_limit")
+        self.assert_checkpoint(4, 2)
+        clients = [RangeSearchIMAP(uids), RangeSearchIMAP(uids)]
+        payload = self.sync(clients, "--cursor", initial["cursor"], "--max-pages", "10")
+        self.assertEqual(payload["pages"], 2)
+        self.assertEqual(payload["inserted"], 3)
+        self.assertEqual(payload["stop_reason"], "exhausted")
+        self.assertEqual(payload["committed_cursor"], "uidvalidity:42;uid:13")
+        self.assertTrue(all("BODY.PEEK[HEADER.FIELDS" in args[2] for c in clients for args in c.fetch_arguments))
+        self.assert_checkpoint(13, 5)
+
+    def test_page_budget_replay_and_empty_tail(self):
+        uids = [1, 2, 3, 4]
+        text = self.sync([RangeSearchIMAP(uids) for _ in range(2)], "--max-pages", "2", as_json=False)
+        for field in ("pages=2", "inserted=4", "stop_reason=page_limit", "committed_cursor=uidvalidity:42;uid:4"):
+            self.assertIn(field, text)
+        replay = self.sync([RangeSearchIMAP(uids) for _ in range(3)], "--max-pages", "4")
+        self.assertEqual(replay["unchanged"], 4)
+        self.assertEqual(replay["stop_reason"], "exhausted")
+        self.assert_checkpoint(4, 4)
+
+    def test_dry_run_advances_only_in_memory(self):
+        initial = self.sync([RangeSearchIMAP([1])])
+        checkpoint = get_checkpoint(self.conn, "imap:INBOX")
+        payload = self.sync([RangeSearchIMAP([2, 3, 4]) for _ in range(2)],
+                            "--cursor", initial["cursor"], "--dry-run", "--max-pages", "2")
+        self.assertEqual(payload["inserted"], 3)
+        self.assertEqual(payload["fetched_cursor"], "uidvalidity:42;uid:4")
+        self.assertIsNone(payload["committed_cursor"])
+        self.assertEqual(get_checkpoint(self.conn, "imap:INBOX"), checkpoint)
+        self.assert_checkpoint(1, 1)
+
+    def test_dry_run_without_database_does_not_create_one(self):
+        self.path += ".preview"
+        payload = self.sync([RangeSearchIMAP([1])], "--dry-run", "--max-pages", "2")
+        self.assertEqual(payload["inserted"], 1)
+        self.assertFalse(Path(self.path).exists())
+
+    def test_malformed_server_reply_is_not_echoed(self):
+        fake = RangeSearchIMAP([3])
+        with mock.patch.object(fake, "uid", return_value=("OK", [b"synthetic-malformed-uid"])):
+            payload = self.sync([RangeSearchIMAP([1, 2]), fake], "--max-pages", "3", rc=1)
+        self.assertEqual(payload["stop_reason"], "malformed_metadata")
+        self.assert_checkpoint(2, 2)
+
+    def test_failed_fetch_and_changed_uidvalidity_keep_first_commit(self):
+        for failing, reason in (
+            (RangeSearchIMAP([3, 4], fail_uid=4), "fetch_failed"),
+            (RangeSearchIMAP([3, 4], uidvalidity=b"43"), "invalid_cursor"),
+            (RangeSearchIMAP([3, 4], uidvalidity=b"synthetic"), "invalid_cursor"),
+        ):
+            with self.subTest(reason=reason):
+                payload = self.sync([RangeSearchIMAP([1, 2]), failing], "--max-pages", "4", rc=1)
+                self.assertFalse(payload["success"])
+                self.assertEqual(payload["pages"], 1)
+                self.assertEqual(payload["stop_reason"], reason)
+                self.assertEqual(payload["committed_cursor"], "uidvalidity:42;uid:2")
+                self.assert_checkpoint(2, 2)
+
+    def test_rollback_does_not_count_or_resume_after_failed_page(self):
+        self.conn.executescript("""
+            CREATE TRIGGER reject_later_page BEFORE UPDATE ON sync_checkpoints
+            BEGIN SELECT RAISE(FAIL, 'synthetic failure'); END;
+        """)
+        payload = self.sync([RangeSearchIMAP([1, 2, 3, 4]) for _ in range(2)], "--max-pages", "3", rc=1)
+        self.assertEqual(payload["stop_reason"], "batch_failed")
+        self.assertEqual(payload["inserted"], 2)
+        self.assertEqual(payload["failed"], 2)
+        self.assertEqual(payload["fetched_cursor"], "uidvalidity:42;uid:4")
+        self.assertEqual(payload["committed_cursor"], "uidvalidity:42;uid:2")
+        self.assert_checkpoint(2, 2)
+
+    def test_non_progressing_page_is_rejected_before_writes(self):
+        page = fetch_batch(self.config, client_factory=lambda *_: RangeSearchIMAP([1, 2]))
+        with mock.patch("mailplus_intelligence.live_adapter.fetch_batch", side_effect=[page, page]):
+            payload = self.sync([], "--max-pages", "3", rc=1)
+        self.assertEqual(payload["stop_reason"], "invalid_cursor")
+        self.assertEqual(payload["pages"], 1)
+        self.assert_checkpoint(2, 2)
+
+    def test_invalid_page_budget_and_malformed_cursor_never_connect(self):
+        for invalid in ("0", "-1", "11", "1.5"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.sync([], "--max-pages", invalid, rc=2)["ok"])
+        for cursor in ("", "42;uid:1", "uidvalidity:42;uid:-1", "uidvalidity:42;uid:4294967296"):
+            with self.subTest(cursor=cursor):
+                self.assertFalse(self.sync([], "--cursor", cursor, rc=2)["ok"])
+        self.assertIsNone(get_checkpoint(self.conn, "imap:INBOX"))
 
 
 if __name__ == "__main__":

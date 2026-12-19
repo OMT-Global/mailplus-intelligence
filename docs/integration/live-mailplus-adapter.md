@@ -7,9 +7,44 @@ parts, or attachment payloads during metadata sync. Automated adapter tests
 exercise the same boundary through an injected fake IMAP client; real connections
 remain an explicit operator action and are not part of CI.
 
-Each invocation fetches one bounded page. To resume, pass the saved cursor with
-`--cursor`; the CLI does not automatically load it from the database. Fake-server
-coverage does not establish real MailPlus integration or production verification.
+Fake-server coverage does not establish real MailPlus integration or production
+verification.
+
+## Bounded catch-up and recovery
+
+`mpi sync run` fetches one page by default. Set `--max-pages` from 1 through 10
+to bound the number of requests to the adapter. Each page opens a new read-only
+session and uses the preceding page’s cursor. Each successful page commits its
+metadata and checkpoint together. The first short or empty page ends the run.
+A full final page can require another invocation to confirm exhaustion.
+
+For an approved live session, use a persistent `--db` path. The following example
+previews up to three pages and then inspects the previously committed checkpoint.
+Even a dry run contacts the mailbox.
+
+```bash live-manual
+mpi sync run --db mailplus.db --max-pages 3 --dry-run --json
+mpi sync checkpoint --db mailplus.db --source imap:INBOX
+```
+
+To resume, pass the saved cursor for the same account and mailbox explicitly,
+for example `--cursor 'uidvalidity:42;uid:123'`. Omitting it starts from the
+beginning. The CLI never loads a starting checkpoint automatically.
+
+Text and JSON results include aggregate counts and these progress fields.
+
+| Field | Meaning |
+| --- | --- |
+| `pages` | Successfully processed pages, including an empty end page |
+| `stop_reason` | `page_limit` or `exhausted` on success. Multi-page errors report `invalid_cursor`, `authentication_failed`, `malformed_metadata`, `fetch_failed` or `batch_failed` and exit nonzero. |
+| `cursor` | Last successfully processed page, including preview progress |
+| `fetched_cursor` | Last validated fetch, which may have failed during indexing |
+| `committed_cursor` | Last checkpoint persisted by this invocation. Empty for previews, in-memory databases or failure before the first commit. |
+
+Use only a committed checkpoint to resume after a failure. If UIDVALIDITY
+changed, stop and verify the mailbox before explicitly restarting. A rejected
+page contributes rejected and failed counts only. Earlier pages remain committed.
+Dry runs report planned counts and leave the index and checkpoint unchanged.
 
 ## Expected Configuration
 
