@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sqlite3
 import tempfile
@@ -9,6 +11,7 @@ import unittest
 from importlib import resources
 from pathlib import Path
 
+from mailplus_intelligence.cli import main
 from mailplus_intelligence.queue import (
     InvalidReviewTransitionError,
     ReviewDecisionError,
@@ -44,6 +47,101 @@ SAMPLE_ARTIFACT = {
     "rule_version": "metadata-rules-v1",
     "created_at": "2026-01-10T10:00:00Z",
 }
+
+
+class ReviewDigestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "review #1.db"
+        self.conn = connect_sqlite(self.path)
+        self.addCleanup(self.conn.close)
+        apply_all_migrations(self.conn)
+
+    def digest(self, *options: str, success: bool = True) -> str:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(["queue", "digest", "--db", str(self.path), *options])
+        self.assertEqual(code, 0 if success else 2, stderr.getvalue())
+        self.assertEqual(stderr.getvalue() if success else stdout.getvalue(), "")
+        return stdout.getvalue() if success else stderr.getvalue()
+
+    def test_priority_totals_revision_and_privacy(self) -> None:
+        for key in ("later", "b", "a", "hold", "repair", "approved", "rejected", "check"):
+            enqueue_candidate(self.conn, {
+                **SAMPLE_ARTIFACT, "artifact_id": key,
+                "artifact_type": "event" if key == "check" else "obligation",
+                "review_status": "review_needed" if key == "check" else "candidate",
+            })
+        for key, decisions in (
+            ("hold", ["deferred"]), ("repair", ["approved", "rollback_needed"]),
+            ("approved", ["approved"]), ("rejected", ["rejected"]),
+        ):
+            for revision, status in enumerate(decisions):
+                decide(self.conn, key, status, reviewer_identity="private-reviewer",
+                       reviewer_notes="private-note", expected_revision=revision)
+        with self.conn:
+            self.conn.execute("UPDATE promotion_queue SET queued_at = '2026-02-01T00:00:00Z'")
+            self.conn.execute("UPDATE promotion_queue SET queued_at = '2026-02-02T00:00:00Z' WHERE artifact_id = 'later'")
+
+        before = list(self.conn.iterdump())
+        raw = self.digest("--json")
+        result = json.loads(raw)
+        self.assertEqual(result["by_status"], {
+            "rollback_needed": 1, "review_needed": 1, "candidate": 3, "deferred": 1,
+        })
+        self.assertEqual(result["by_type"], {"event": 1, "obligation": 5})
+        self.assertEqual([item["artifact_id"] for item in result["items"]],
+                         ["repair", "check", "a", "b", "later", "hold"])
+        self.assertEqual(result["items"][0], {
+            "artifact_id": "repair", "revision": 2, "review_status": "rollback_needed",
+            "artifact_type": "obligation", "queued_at": "2026-02-01T00:00:00Z",
+        })
+        text = self.digest("--limit", "1")
+        self.assertIn("Outstanding reviews: 6 (showing 1)", text)
+        self.assertIn("[rollback_needed] repair  r2", text)
+        self.assertNotIn("[review_needed] check", text)
+        for sensitive in ("private-", "Alice", "example.test", "fixture-export-", "thread-a"):
+            self.assertNotIn(sensitive, text + raw)
+        self.assertEqual(list(self.conn.iterdump()), before)
+
+    def test_type_filter_and_limit_do_not_truncate_totals(self) -> None:
+        for index in range(105):
+            enqueue_candidate(self.conn, {**SAMPLE_ARTIFACT, "artifact_id": f"item-{index}"})
+        enqueue_candidate(self.conn, {**SAMPLE_ARTIFACT, "artifact_id": "other", "artifact_type": "event"})
+        result = json.loads(self.digest("--type", "obligation", "--json"))
+        self.assertEqual(result["total"], 105)
+        self.assertEqual(result["by_type"], {"obligation": 105})
+        self.assertEqual(result["by_status"]["candidate"], 105)
+        self.assertEqual(len(result["items"]), 10)
+        self.assertTrue(all(item["artifact_type"] == "obligation" for item in result["items"]))
+
+    def test_invalid_legacy_id_is_masked(self) -> None:
+        with self.conn:
+            self.conn.execute("""
+                INSERT INTO promotion_queue (
+                  artifact_id, artifact_type, source_message_ids, source_locators, evidence_refs,
+                  source_thread_key, summary, confidence, provenance, extractor_version,
+                  artifact_created_at, initial_review_status, review_status
+                ) VALUES (
+                  'contact@example.test', 'event', '[]', '[]', '[]', 'legacy', 'legacy',
+                  'low', 'legacy', 'unknown', CURRENT_TIMESTAMP, 'candidate', 'candidate'
+                )
+            """)
+        raw = self.digest("--json")
+        self.assertNotIn("contact@example.test", raw + self.digest())
+        self.assertEqual(json.loads(raw)["items"][0]["artifact_id"], "<redacted>")
+
+    def test_empty_invalid_and_missing_database(self) -> None:
+        self.assertEqual(json.loads(self.digest("--json"))["items"], [])
+        for field, value in (("--limit", "0"), ("--limit", "101"), ("--type", "unknown")):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(json.loads(self.digest("--json", field, value, success=False))["ok"])
+        self.path = self.path.with_name("missing.db")
+        self.assertFalse(json.loads(self.digest("--json", success=False))["ok"])
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(b"invalid database")
+        self.assertFalse(json.loads(self.digest("--json", success=False))["ok"])
 
 
 class PromotionQueueTests(unittest.TestCase):
