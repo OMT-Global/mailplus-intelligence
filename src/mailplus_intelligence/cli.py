@@ -212,6 +212,37 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_followups(args: argparse.Namespace) -> int:
+    from datetime import datetime, timezone
+
+    from .followups import followups
+
+    if args.db == ":memory:":
+        raise ValueError("Use --db with an existing single-account index.")
+    try:
+        now = datetime.fromisoformat(args.as_of) if args.as_of is not None else datetime.now(timezone.utc)
+    except ValueError:
+        raise ValueError("Use an ISO timestamp with a UTC offset for --as-of.") from None
+    uri = Path(args.db).resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.execute("BEGIN")
+        report = followups(conn, self_addresses=args.addresses, as_of=now,
+                           min_age_hours=args.min_age_hours, limit=args.limit)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Possible follow-ups at {report['as_of']} (coverage {report['coverage']})")
+        for warning in report["warnings"]:
+            print(warning)
+        for direction in ("incoming", "outgoing"):
+            print(f"{direction.capitalize()} ({report['totals'][direction]})")
+            for item in report[direction]:
+                print(f"  {item['age_hours']}h  {item['thread_key']}  {item['locator']}  {item['reason']}")
+                for warning in item["warnings"]:
+                    print(f"    {warning}")
+    return 0
+
+
 # ── thread ────────────────────────────────────────────────────────────────────
 
 def cmd_thread(args: argparse.Namespace) -> int:
@@ -553,6 +584,12 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("correspondent")
     hp.add_argument("--limit", type=int, default=100)
 
+    fp = sub.add_parser("followups", help="Suggest conversations to check for replies")
+    fp.add_argument("--self", dest="addresses", action="append", required=True, help="Your address, repeat for aliases")
+    fp.add_argument("--as-of", help="ISO timestamp with UTC offset (default now)")
+    fp.add_argument("--min-age-hours", type=int, default=24, help="Minimum age in hours (default 24)")
+    fp.add_argument("--limit", type=int, default=20, help="Maximum suggestions per direction (1 to 200)")
+
     # thread
     tp = sub.add_parser("thread", help="Inspect a reconstructed thread")
     tp.add_argument("thread_id", help="Thread key")
@@ -643,6 +680,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_search(args)
         elif args.command == "history":
             return cmd_history(args)
+        elif args.command == "followups":
+            return cmd_followups(args)
         elif args.command == "thread":
             return cmd_thread(args)
         elif args.command == "queue":
