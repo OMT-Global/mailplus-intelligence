@@ -505,6 +505,19 @@ def cmd_sync(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .doctor import format_doctor_report, run_fixture_doctor
 
+    if args.probe_imap:
+        from .live_adapter import probe_imap
+
+        stages = probe_imap()
+        ok = "failed" not in stages.values()
+        if args.json:
+            print(json.dumps({"schema": "imap-probe-v1", "ok": ok, "stages": stages}))
+        else:
+            print("MailPlus IMAP diagnostic (imap-probe-v1)")
+            for name, result in stages.items():
+                print(f"  {name}: {result}")
+        return 0 if ok else 1
+
     report = run_fixture_doctor(args.project_root or ".")
     if args.json:
         print(json.dumps(
@@ -604,7 +617,8 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--dry-run", action="store_true", help="Fetch and validate without writing the index or checkpoint")
 
     # doctor
-    dp = sub.add_parser("doctor", help="Run fixture-mode preflight checks")
+    dp = sub.add_parser("doctor", allow_abbrev=False, help="Run offline checks or an explicit IMAP diagnostic")
+    dp.add_argument("--probe-imap", action="store_true", help="Contact the configured mailbox read-only")
     dp.add_argument("--project-root", dest="project_root", default=".")
 
     return parser

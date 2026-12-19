@@ -7,6 +7,7 @@ import imaplib
 import os
 import re
 import socket
+import ssl
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default
@@ -18,6 +19,7 @@ from .sync import SyncBatch
 LIVE_REQUIRED_ENV_VARS = ("MAILPLUS_HOST", "MAILPLUS_USER", "MAILPLUS_TOKEN")
 LIVE_OPTIONAL_ENV_VARS = ("MAILPLUS_MAILBOX", "MAILPLUS_PAGE_SIZE", "MAILPLUS_PORT")
 MAX_MAILBOX_CHARS = 255
+_HEADER_REQUEST = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)] FLAGS)"
 
 
 class LiveAdapterError(RuntimeError):
@@ -135,6 +137,55 @@ def _metadata_record(raw_headers: bytes, uid: str, config: LiveAdapterConfig, fl
     }
 
 
+def probe_imap() -> dict[str, str]:
+    """Return only stage outcomes. Protocol responses may contain private mail."""
+    checks = dict.fromkeys(("configuration", "tls", "authentication", "selection", "metadata"), "untested")
+    stage = "configuration"
+    client = None
+    try:
+        config = load_live_config()
+        checks[stage] = "ok"
+        stage = "tls"
+        client = imaplib.IMAP4_SSL(
+            config.host, config.port, ssl_context=ssl.create_default_context(), timeout=10
+        )
+        checks[stage] = "ok"
+        stage = "authentication"
+        if client.login(config.user, config.token)[0] != "OK":
+            raise LiveAuthenticationError()
+        checks[stage] = "ok"
+        stage = "selection"
+        status, counts = client.select(config.mailbox, readonly=True)
+        if status != "OK" or not counts or not counts[0].isdigit():
+            raise LiveBackendUnavailable()
+        checks[stage] = "ok"
+        stage = "metadata"
+        if int(counts[0]) == 0:
+            checks[stage] = "no_sample"
+        else:
+            # One sequence number avoids enumerating every UID in a large mailbox.
+            status, data = client.fetch("1", _HEADER_REQUEST)
+            if status != "OK" or not data or not isinstance(data[0], tuple):
+                raise LiveBackendUnavailable()
+            envelope, headers = data[0]
+            if not headers or b"FLAGS (" not in envelope.upper():
+                raise LiveMetadataMalformed()
+            checks[stage] = "ok"
+    except (LiveAdapterError, imaplib.IMAP4.error, OSError, ValueError, TypeError, AttributeError, IndexError):
+        checks[stage] = "failed"
+    finally:
+        if client is not None:
+            try:
+                client.logout()
+            except Exception:
+                # A failed logout must not expose server text or mask an earlier failure.
+                try:
+                    client.shutdown()
+                except Exception:
+                    pass
+    return checks
+
+
 def fetch_batch(config: LiveAdapterConfig, cursor: str = "", *, client_factory: Callable[[str, int], _IMAPClient] | None = None) -> SyncBatch:
     """Fetch one bounded metadata/header page using IMAP read-only semantics."""
 
@@ -166,7 +217,7 @@ def fetch_batch(config: LiveAdapterConfig, cursor: str = "", *, client_factory: 
         uids = [str(uid) for uid in sorted(matched_uids) if uid > last_uid][: config.page_size]
         records: list[dict[str, Any]] = []
         for uid in uids:
-            status, payload = client.uid("fetch", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM TO CC DATE REFERENCES IN-REPLY-TO)] FLAGS)")
+            status, payload = client.uid("fetch", uid, _HEADER_REQUEST)
             if status != "OK" or not payload or not isinstance(payload[0], tuple):
                 raise LiveBackendUnavailable("IMAP metadata fetch failed")
             records.append(_metadata_record(payload[0][1], uid, config, _fetch_flags(payload[0][0])))
