@@ -7,12 +7,14 @@ Outputs conform to the semantic artifact contract (semantic_contract.py).
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from .classifier import ClassificationResult, classify_metadata
-from .semantic_contract import SemanticArtifact
+from .classifier import classify_metadata
+from .semantic_contract import MAX_SOURCE_MESSAGE_IDS, SemanticArtifact
+from .source_fetch import minimize_source_text
 from .threading import ReconstructedThread
 
 
@@ -85,18 +87,73 @@ def extract_from_thread(
 
     candidates: list[ExtractionCandidate] = []
 
-    summary_candidate = _build_thread_summary(thread, thread_messages, classification)
+    summary_candidate = _build_thread_summary(thread, thread_messages, classification.lane)
     candidates.append(summary_candidate)
 
-    obligation = _try_obligation(thread, thread_messages, classification)
+    obligation = _try_obligation(thread, thread_messages)
     if obligation:
         candidates.append(obligation)
 
-    event = _try_event(thread, thread_messages, classification)
+    event = _try_event(thread, thread_messages, classification.lane)
     if event:
         candidates.append(event)
 
     return candidates
+
+
+def extract_indexed_thread(
+    connection: sqlite3.Connection, thread_key: str,
+) -> list[ExtractionCandidate]:
+    """Use only the saved, matching per-message decisions from the index."""
+    rows = connection.execute(
+        """
+        SELECT m.message_id, m.subject, m.locator_export_id, p.email,
+               d.lane, d.thread_confidence
+        FROM threads t
+        JOIN messages m ON m.thread_id = t.id
+        JOIN ingest_decisions d ON d.locator_export_id = m.locator_export_id
+                               AND d.thread_key = t.thread_key
+        JOIN message_participants mp ON mp.message_id = m.id AND mp.role = 'from'
+        JOIN participants p ON p.id = mp.participant_id
+        WHERE t.thread_key = ? AND d.source_state = 'present'
+          AND d.suppression_action = 'allow' AND d.extraction_eligible = 1
+        ORDER BY m.sent_at, m.locator_export_id
+        LIMIT ?
+        """,
+        (thread_key, MAX_SOURCE_MESSAGE_IDS + 1),
+    ).fetchall()
+    if not rows:
+        if not connection.execute("SELECT 1 FROM threads WHERE thread_key = ?", (thread_key,)).fetchone():
+            raise ValueError("thread not found in the local index")
+        return []
+    if len(rows) > MAX_SOURCE_MESSAGE_IDS:
+        raise ValueError("too many eligible messages for a single evidence-backed summary")
+    if any(row["lane"] not in EXTRACTION_LANES for row in rows):
+        raise ValueError("invalid extraction lane in saved decisions")
+
+    messages = [
+        {
+            "message_id": row["message_id"],
+            "subject": minimize_source_text(row["subject"]),
+            "from": minimize_source_text(row["email"]),
+            "locator": {"export_id": row["locator_export_id"]},
+            "lane": row["lane"],
+        }
+        for row in rows
+    ]
+    confidence_order = ("review-needed", "low", "medium", "high")
+    thread = ReconstructedThread(
+        thread_id=thread_key,
+        message_fixture_ids=tuple(row["locator_export_id"] for row in rows),
+        confidence=min((row["thread_confidence"] for row in rows), key=confidence_order.index),
+        basis=("ingest_decisions",),
+    )
+    candidates = (
+        _build_thread_summary(thread, messages, messages[0]["lane"], indexed=True),
+        _try_obligation(thread, messages),
+        _try_event(thread, messages),
+    )
+    return [SemanticArtifact.from_value(item) for item in candidates if item is not None]
 
 
 def extract_from_corpus(
@@ -126,12 +183,18 @@ def _message_ids(thread_messages: list[dict[str, Any]]) -> tuple[str, ...]:
 def _build_thread_summary(
     thread: ReconstructedThread,
     thread_messages: list[dict[str, Any]],
-    classification: ClassificationResult,
+    lane: str,
+    *,
+    indexed: bool = False,
 ) -> ExtractionCandidate:
-    subjects = list({str(m.get("subject", "")) for m in thread_messages})
-    senders = list({str(m.get("from", "")) for m in thread_messages})
+    if indexed:
+        # Preserve the saved order across processes, including hash seed changes.
+        subjects = [thread_messages[0]["subject"]]
+        senders = list(dict.fromkeys(m["from"] for m in thread_messages))
+    else:
+        subjects = list({str(m.get("subject", "")) for m in thread_messages})
+        senders = list({str(m.get("from", "")) for m in thread_messages})
     count = len(thread_messages)
-    lane = classification.lane
     subject_str = subjects[0] if subjects else "(no subject)"
     sender_str = ", ".join(senders[:3])
     summary = (
@@ -160,7 +223,6 @@ def _build_thread_summary(
 def _try_obligation(
     thread: ReconstructedThread,
     thread_messages: list[dict[str, Any]],
-    classification: ClassificationResult,
 ) -> ExtractionCandidate | None:
     for msg in thread_messages:
         subject = str(msg.get("subject", "")).lower()
@@ -188,11 +250,12 @@ def _try_obligation(
 def _try_event(
     thread: ReconstructedThread,
     thread_messages: list[dict[str, Any]],
-    classification: ClassificationResult,
+    fixture_lane: str | None = None,
 ) -> ExtractionCandidate | None:
-    if classification.lane not in {"travel", "financial", "legal"}:
-        return None
     for msg in thread_messages:
+        lane = fixture_lane or msg["lane"]
+        if lane not in {"travel", "financial", "legal"}:
+            continue
         subject = str(msg.get("subject", "")).lower()
         if any(token in subject for token in EVENT_SUBJECT_TOKENS):
             locs = _locators([msg])
@@ -203,7 +266,7 @@ def _try_event(
                 source_message_ids=(str(msg["message_id"]),),
                 source_locators=locs,
                 evidence_refs=locs,
-                summary=f"{classification.lane.capitalize()} event: '{msg.get('subject', '')}' from {msg.get('from', '?')}.",
+                summary=f"{lane.capitalize()} event: '{msg.get('subject', '')}' from {msg.get('from', '?')}.",
                 confidence="medium",
                 review_status="candidate",
                 provenance="deterministic",
