@@ -2,8 +2,9 @@
 
 `live_adapter.py` implements credential-gated, read-only IMAPS metadata
 fetching. `mpi sync run` calls `fetch_batch()` and passes its `SyncBatch` to
-`run_sync_batch()`. Each invocation fetches one bounded page of headers and
-flags; it does not fetch message bodies or attachment payloads.
+`run_sync_batch()`. Each invocation fetches one page of headers and flags by
+default. Use `--max-pages` to process up to ten pages with independent atomic
+checkpoints. The adapter never fetches message bodies or attachment payloads.
 
 ## Configuration
 
@@ -47,9 +48,9 @@ production operation remain unverified. Existing tests verify read-only mailbox
 selection, header-only requests, flags, UIDVALIDITY cursor construction,
 invalidation, and authentication failure.
 
-Resume requires passing the prior cursor to `fetch_batch()` or supplying
-`mpi sync run --cursor`; the CLI does not automatically read the saved
-checkpoint. The cursor records UIDVALIDITY and the last processed UID. See the
+Resume between invocations requires passing the prior cursor to `fetch_batch()`
+or supplying `mpi sync run --cursor`. The CLI passes the cursor between pages
+within a run. The cursor records UIDVALIDITY and the last processed UID. See the
 [adapter contract](integration/live-mailplus-adapter.md) for details.
 
 `mpi doctor` checks local configuration without network access. Reachability,
