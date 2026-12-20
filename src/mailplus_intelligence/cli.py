@@ -603,6 +603,12 @@ def build_parser() -> argparse.ArgumentParser:
     sr.add_argument("--cursor", help="Existing IMAP UIDVALIDITY/UID cursor")
     sr.add_argument("--dry-run", action="store_true", help="Fetch and validate without writing the index or checkpoint")
 
+    bp = sub.add_parser("brief", help="Summarize local daily activity and current work")
+    bp.add_argument("--date", required=True, help="Local day (YYYY-MM-DD)")
+    bp.add_argument("--timezone", required=True, help="IANA time zone, e.g. America/Chicago")
+    bp.add_argument("--self", dest="addresses", action="append", help="Own address or alias for follow-ups")
+    bp.add_argument("--limit", type=int, default=10, help="Details per section (1–100)")
+
     # doctor
     dp = sub.add_parser("doctor", help="Run fixture-mode preflight checks")
     dp.add_argument("--project-root", dest="project_root", default=".")
@@ -651,6 +657,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_export(args)
         elif args.command == "seed":
             return cmd_seed(args)
+        elif args.command == "brief":
+            from .brief import daily_brief, format_brief
+
+            report = daily_brief(args.db, args.date, args.timezone, args.addresses, args.limit)
+            print(json.dumps(report, indent=2) if args.json else format_brief(report))
+            return 0
         elif args.command == "doctor":
             return cmd_doctor(args)
         elif args.command == "sync":
