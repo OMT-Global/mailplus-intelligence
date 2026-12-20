@@ -341,14 +341,47 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 # ── export ────────────────────────────────────────────────────────────────────
 
+def _export_preflight(args: argparse.Namespace) -> int:
+    from .exporters import preflight_export
+    from .schema import current_schema_version
+
+    # Bypass database creation, migrations and permission changes in _setup_db.
+    if args.db == ":memory:":
+        raise ValueError("export preflight requires an existing review database (--db)")
+    uri = Path(args.db).absolute().as_uri() + "?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            if current_schema_version(conn) < 4:
+                raise ValueError("export preflight requires a migrated review queue")
+            report = preflight_export(conn)
+    except sqlite3.DatabaseError:
+        _emit_error(args, "export preflight requires an existing readable review database (--db)")
+        return 2
+
+    if args.json:
+        print(json.dumps(report.__dict__, indent=2))
+    else:
+        print(
+            f"Export preflight: ready={report.ready} blocked={report.blocked} "
+            f"rollback_needed={report.rollback_needed}"
+        )
+        for problem in report.problems:
+            print(f"  {problem['artifact_id']} r{problem['revision']} {problem['reason']}")
+    return 1 if report.blocked else 0
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     from .exporters import export_approved_candidates
-    from .queue import get_queue
+    from .queue import iter_export_candidates
 
+    if args.preflight:
+        return _export_preflight(args)
     output_dir = Path(args.output)
     conn = _setup_db(args.db)
     try:
-        approved = get_queue(conn, status="approved") + get_queue(conn, status="corrected")
+        approved = list(iter_export_candidates(conn))
         artifacts = (
             export_approved_candidates(
                 approved,
@@ -582,6 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     # export
     ep = sub.add_parser("export", help="Dry-run export of approved candidates")
     ep.add_argument("--output", default="./export-artifacts", help="Output directory")
+    ep.add_argument("--preflight", action="store_true", help="Check review eligibility without exporting")
 
     # seed
     seedp = sub.add_parser("seed", help="Seed a local DB from fixture metadata")

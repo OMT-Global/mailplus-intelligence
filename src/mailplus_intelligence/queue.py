@@ -359,6 +359,21 @@ def get_queue(
     return [_queue_item(row) for row in rows]
 
 
+def iter_export_candidates(connection: sqlite3.Connection) -> Iterator[QueueItem]:
+    """Inspect every eligible revision, without the interactive queue page limit."""
+
+    rows = connection.execute(
+        """
+        SELECT * FROM promotion_queue
+        WHERE review_status IN (?, ?)
+        ORDER BY review_status, queued_at DESC, artifact_id
+        """,
+        tuple(EXPORT_ELIGIBLE_STATES),
+    )
+    for row in rows:
+        yield _queue_item(row)
+
+
 def get_item(connection: sqlite3.Connection, artifact_id: str) -> QueueItem | None:
     """Fetch a single queue item by artifact ID."""
 

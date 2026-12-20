@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from mailplus_intelligence.cli import main
 from mailplus_intelligence.exporters import (
     ExportEligibilityError,
     export_approved_candidates,
@@ -381,6 +384,123 @@ class DryRunExporterTests(unittest.TestCase):
 
         self.assertEqual(artifacts, [])
         self.assertEqual(manifest["artifact_count"], 0)
+
+
+class ExportPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "review #1.db"
+        self.output = self.db.parent / "private-output"
+        self.conn = connect_sqlite(self.db)
+        self.addCleanup(self.conn.close)
+        apply_all_migrations(self.conn)
+
+    def _export(self, *options: str, expected: int = 0) -> str:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = main(["export", "--db", str(self.db), "--output", str(self.output), *options])
+        self.assertEqual(status, expected, stderr.getvalue())
+        if expected == 2:
+            self.assertEqual(stdout.getvalue(), "")
+            return stderr.getvalue()
+        self.assertEqual(stderr.getvalue(), "")
+        return stdout.getvalue()
+
+    def _add(self, name: str, decision: str) -> None:
+        enqueue_candidate(self.conn, _artifact(name))
+        decide(
+            self.conn, name, decision, expected_revision=0,
+            reviewer_identity="reviewer@example.test", reviewer_notes="Private review",
+            corrected_summary="Private correction" if decision == "corrected" else None,
+        )
+
+    def test_no_output_creation_or_database_bootstrap(self) -> None:
+        self.assertEqual(json.loads(self._export("--preflight", "--json")), {
+            "preflight": True, "ready": 0, "blocked": 0, "rollback_needed": 0, "problems": [],
+        })
+        self.conn.execute("PRAGMA user_version = 3")
+        self.assertFalse(json.loads(self._export("--preflight", "--json", expected=2))["ok"])
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.db = self.db.parent / "missing.db"
+        self.assertFalse(json.loads(self._export("--preflight", "--json", expected=2))["ok"])
+        self.assertFalse(self.db.exists())
+        self.assertFalse(self.output.exists())
+        self.db = Path(":memory:")
+        self.assertIn("--db", json.loads(self._export("--preflight", "--json", expected=2))["error"])
+
+    def test_checks_latest_review_provenance_and_correction_without_writing(self) -> None:
+        for name in ("missing", "rollback", "ready"):
+            self._add(name, "approved")
+        for name in ("stale", "blank", "edited"):
+            self._add(name, "corrected")
+        self._add("excluded", "rejected")
+        decide(self.conn, "rollback", "rollback_needed", expected_revision=1,
+               reviewer_identity="reviewer@example.test", reviewer_notes="Superseded")
+        # Simulate imported, inconsistent review records.
+        self.conn.execute("DROP TRIGGER promotion_queue_immutable_envelope")
+        self.conn.execute("UPDATE promotion_queue SET evidence_refs = '[]' WHERE artifact_id = 'missing'")
+        self.conn.execute("DROP TRIGGER review_events_append_only_update")
+        self.conn.execute("UPDATE review_events SET reviewer_notes = 'Changed' WHERE artifact_id = 'stale'")
+        self.conn.execute("UPDATE review_events SET corrected_summary = '' WHERE artifact_id = 'blank'")
+        self.conn.execute("UPDATE promotion_queue SET corrected_summary = '' WHERE artifact_id = 'blank'")
+        self.conn.commit()
+
+        before = list(self.conn.iterdump())
+        report = json.loads(self._export("--preflight", "--json", expected=1))
+        self.assertEqual(report, {
+            "preflight": True, "ready": 2, "blocked": 3, "rollback_needed": 1,
+            "problems": [
+                {"artifact_id": "missing", "revision": 1, "reason": "incomplete_provenance"},
+                {"artifact_id": "blank", "revision": 1, "reason": "missing_correction"},
+                {"artifact_id": "stale", "revision": 1, "reason": "review_mismatch"},
+            ],
+        })
+        output = self._export("--preflight", expected=1)
+        self.assertIn("ready=2 blocked=3 rollback_needed=1", output)
+        self.assertIn("stale r1 review_mismatch", output)
+        for private in ("Private", "Summary", "example.test", "private-output", "fixture-export"):
+            self.assertNotIn(private, output)
+        self.assertEqual(list(self.conn.iterdump()), before)
+        self.assertFalse(self.output.exists())
+
+    def test_caps_problem_details_without_truncating_counts(self) -> None:
+        for i in reversed(range(25)):
+            self._add(f"item-{i:02}", "approved")
+        self.conn.execute("UPDATE promotion_queue SET queued_at = '2026-01-10T10:00:00Z'")
+        self.conn.execute("DROP TRIGGER review_events_append_only_delete")
+        self.conn.execute("DELETE FROM review_events")
+        self.conn.commit()
+        report = json.loads(self._export("--preflight", "--json", expected=1))
+        self.assertEqual(report["blocked"], 25)
+        self.assertEqual([p["artifact_id"] for p in report["problems"]], [f"item-{i:02}" for i in range(20)])
+
+    def test_unsafe_legacy_id_is_not_printed(self) -> None:
+        enqueue_candidate(self.conn, _artifact("imported"))
+        self.conn.execute("DROP TRIGGER promotion_queue_immutable_envelope")
+        self.conn.execute("DROP TRIGGER promotion_queue_review_snapshot_consistent")
+        self.conn.execute(
+            "UPDATE promotion_queue SET review_status = 'approved', artifact_id = 'private@example.test'"
+        )
+        self.conn.commit()
+        for options in ((), ("--json",)):
+            output = self._export("--preflight", *options, expected=1)
+            self.assertNotIn("private@example.test", output)
+            self.assertIn("incomplete_provenance", output)
+
+    def test_preflight_and_repeat_dry_run_cover_more_than_one_page_per_state(self) -> None:
+        for i in range(101):
+            self._add(f"approved-{i}", "approved")
+            self._add(f"corrected-{i}", "corrected")
+        report = json.loads(self._export("--preflight", "--json"))
+        self.assertEqual(report["ready"], 202)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM export_outbox").fetchone()[0], 0)
+        first = json.loads(self._export("--json"))
+        self.assertEqual(first["artifact_count"], 202)
+        self.assertEqual(json.loads(self._export("--json")), first)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM export_outbox").fetchone()[0], 202)
+        self.assertEqual(len(list(self.output.rglob("*.json"))), 203)
 
 
 if __name__ == "__main__":
