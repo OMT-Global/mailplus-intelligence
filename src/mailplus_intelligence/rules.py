@@ -7,16 +7,34 @@ import os
 import re
 import sqlite3
 from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from contextlib import closing
 from email.utils import parseaddr
 from pathlib import Path
+from types import MappingProxyType
 
 from .classifier import LANE_RULES
 
 _LANES = {lane for lane, _ in LANE_RULES} | {"ignore_noise", "review_needed"}
 RULE_CODE = re.compile(r"personal:v[1-9][0-9]{0,5}:r[1-9][0-9]{0,5}")
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
-RuleMap = dict[tuple[str, str], tuple[str, str]]
+RuleMap = Mapping[tuple[str, str], tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class RuleSet:
+    version: int | None
+    entries: RuleMap = field(repr=False)
+
+    def summary(self) -> dict:
+        return {"enabled": self.version is not None, "version": self.version, "count": len(self.entries)}
+
+
+def describe_rules(summary: dict) -> str:
+    if not summary["enabled"]:
+        return "rules: disabled"
+    return f"rules: version={summary['version']} count={summary['count']}"
 
 
 def _unique(pairs):
@@ -32,7 +50,7 @@ def _number(value):
     return type(value) is int and 1 <= value <= 999999
 
 
-def load_rules(path: str) -> RuleMap:
+def load_rules(path: str) -> RuleSet:
     """Validate the whole ruleset without rendering any operator values."""
     try:
         file = Path(path)
@@ -63,14 +81,14 @@ def load_rules(path: str) -> RuleMap:
                 raise ValueError
             rules[kind, value] = lane, f"personal:v{data['version']}:r{rid}"
             ids.add(rid)
-        return rules
+        return RuleSet(data["version"], MappingProxyType(rules))
     except (OSError, ValueError, RecursionError):
         raise ValueError("invalid local rule file, check version, fields and duplicate IDs or matches") from None
 
 
-def active_rules() -> RuleMap:
+def active_rules() -> RuleSet:
     path = os.environ.get("MPI_RULES_FILE")
-    return load_rules(path) if path else {}
+    return load_rules(path) if path else RuleSet(None, MappingProxyType({}))
 
 
 def match_rule(rules: RuleMap, sender: str, labels, lane: str, suppression: str):
@@ -91,36 +109,66 @@ def match_rule(rules: RuleMap, sender: str, labels, lane: str, suppression: str)
     return None
 
 
+_BASE_LANES = {f"classification:{lane}_metadata_rule": lane for lane, _ in LANE_RULES}
+_BASE_LANES.update({
+    "classification:no_rule_match": "review_needed",
+    "classification:noise_suppression": "ignore_noise",
+})
+
+
+def _before_personal_rule(lane, eligible, action, reasons):
+    """Recover the original decision without reclassifying private metadata."""
+    codes = reasons.split(",")
+    if not any(RULE_CODE.fullmatch(code) for code in codes):
+        return lane, bool(eligible)
+    classified = [code for code in codes if code.startswith("classification:")]
+    if len(classified) != 1 or classified[0] not in _BASE_LANES:
+        raise ValueError("cannot preview: missing or ambiguous saved classification")
+    base = "project" if "project-operator-override" in codes else _BASE_LANES[classified[0]]
+    return base, action == "allow" and base not in {"ignore_noise", "review_needed"}
+
+
 def preview(database: str, path: str, folder: str | None, limit: int) -> dict:
     rules = load_rules(path)
     if not 1 <= limit <= 100:
         raise ValueError("sample limit must be between 1 and 100")
     counts, sample = Counter(), []
     eligibility_changes = 0
+    excluded = 0
     uri = Path(database).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         rows = conn.execute("""
-            SELECT m.id, p.email, d.lane, d.suppression_action, d.extraction_eligible,
+            SELECT m.id,
+                   (SELECT CASE WHEN count(*) = 1 THEN min(p.email) END
+                    FROM message_participants mp
+                    LEFT JOIN participants p ON p.id = mp.participant_id
+                    WHERE mp.message_id = m.id AND mp.role = 'from'),
+                   d.lane, d.suppression_action, d.extraction_eligible, d.reason_codes,
                    (SELECT json_group_array(l.name) FROM message_labels ml
                     JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = m.id)
             FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
-            JOIN ingest_decisions d ON d.locator_export_id = m.locator_export_id
-            JOIN message_participants mp ON mp.message_id = m.id AND mp.role = 'from'
-            JOIN participants p ON p.id = mp.participant_id
-            WHERE d.source_state = 'present' AND (? IS NULL OR b.folder_path = ?)
+            LEFT JOIN ingest_decisions d ON d.locator_export_id = m.locator_export_id
+            WHERE (d.source_state = 'present' OR d.locator_export_id IS NULL)
+              AND (? IS NULL OR b.folder_path = ?)
             ORDER BY m.id
         """, (folder, folder))
-        for mid, sender, lane, action, eligible, labels in rows:
+        for mid, sender, lane, action, eligible, reasons, labels in rows:
+            if lane is None or sender is None:
+                excluded += 1
+                continue
             if lane not in _LANES:
                 lane = "unknown"
-            match = match_rule(rules, sender, json.loads(labels), lane, action)
-            proposed = match[0] if match else lane
+            base, allowed = _before_personal_rule(lane, eligible, action, reasons)
+            match = match_rule(rules.entries, sender, json.loads(labels), base, action)
+            proposed = match[0] if match else base
+            eligibility_changes += int(bool(eligible) != (match is not None or allowed))
             counts[lane, proposed] += 1
             if match:
-                eligibility_changes += int(not eligible)
                 if len(sample) < limit:
                     sample.append({"reference": f"m{mid}", "rule": match[1]})
     return {
+        "rules": rules.summary(),
+        "excluded": excluded,
         "total": sum(counts.values()), "eligibility_changes": eligibility_changes,
         "transitions": [{"old": a, "new": b, "count": n} for (a, b), n in sorted(counts.items())],
         "sample": sample,
