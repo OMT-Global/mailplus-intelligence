@@ -154,11 +154,30 @@ def _runtime_configuration_errors() -> tuple[type[BaseException], ...]:
 
 # ── search ────────────────────────────────────────────────────────────────────
 
+@contextlib.contextmanager
+def _search_snapshot(database: str):
+    if database == ":memory:":
+        with contextlib.closing(_setup_db(database)) as conn:
+            yield conn
+        return
+
+    # Read the decision and its related metadata from the same commit.
+    uri = Path(database).resolve().as_uri() + "?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(
+            "Cannot read the index. Check the database parent directory and use an existing, compatible --db."
+        ) from exc
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from .index_writer import search_messages
 
-    conn = _setup_db(args.db)
-    try:
+    with _search_snapshot(args.db) as conn:
         results = search_messages(
             conn,
             sender=args.sender,
@@ -182,8 +201,6 @@ def cmd_search(args: argparse.Namespace) -> int:
             cursor=args.cursor,
             limit=args.limit,
         )
-    finally:
-        conn.close()
 
     if args.json:
         print(json.dumps(results, indent=2))
