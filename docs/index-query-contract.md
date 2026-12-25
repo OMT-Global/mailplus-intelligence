@@ -59,6 +59,10 @@ lanes display as `unknown`. A message without a decision has a null explanation
 and matches none of these three filters. Without `--explain` the result shape
 is unchanged.
 
+Search includes at most one distinct personal rule code per decision. If a
+stored row contains conflicting rule IDs, search omits those IDs rather than
+attributing the decision to one of them. Known built-in reasons still appear.
+
 ## Result Shape
 
 Each result should include:

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .classifier import LANE_RULES
 from .mapper import AttachmentRecord
+from .rules import RULE_CODE
 
 if TYPE_CHECKING:
     from .mapper import IndexRecord
@@ -724,7 +725,9 @@ _REASON_CODES = {
 
 def _known_reasons(raw: str) -> list[str]:
     """Scan all tokens, without copying an unbounded token or building a split list."""
-    limit = max(map(len, _REASON_CODES))
+    limit = max(max(map(len, _REASON_CODES)), len("personal:v999999:r999999"))
+    personal = None
+    conflict = False
     found = set()
     start = 0
     while start < len(raw):
@@ -735,7 +738,13 @@ def _known_reasons(raw: str) -> list[str]:
             code = raw[start:end]
             if code in _REASON_CODES:
                 found.add(code)
+            elif RULE_CODE.fullmatch(code):
+                conflict |= personal is not None and personal != code
+                personal = code
         start = end + 1
+    # Ingest assigns one rule. Do not attribute a conflicting set to any one ID.
+    if personal and not conflict:
+        found.add(personal)
     return sorted(found)
 
 

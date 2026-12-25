@@ -420,12 +420,14 @@ def cmd_seed(args: argparse.Namespace) -> int:
     from .extractor import extract_from_corpus
     from .fixtures import load_metadata_fixture_corpus
     from .queue import enqueue_candidate
+    from .rules import active_rules, describe_rules
     from .sync import sync_from_fixture_corpus
     from .threading import reconstruct_fixture_threads
 
+    rules = active_rules()
     conn = _setup_db(args.db)
     try:
-        result = sync_from_fixture_corpus(conn, args.from_fixtures)
+        result = sync_from_fixture_corpus(conn, args.from_fixtures, rules=rules)
         corpus = load_metadata_fixture_corpus(args.from_fixtures)
         threads = reconstruct_fixture_threads(corpus.messages)
         candidates = extract_from_corpus(threads, corpus.messages)
@@ -451,6 +453,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
             "failed": result.failed,
             "queued": queued,
             "queue_skipped": skipped,
+            "rules": rules.summary(),
         }, indent=2))
     else:
         print(
@@ -460,6 +463,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
             f"failed={result.failed}, "
             f"queued={queued}, queue_skipped={skipped}."
         )
+        print(describe_rules(rules.summary()))
     return 0 if result.success else 1
 
 
@@ -469,6 +473,9 @@ def cmd_seed(args: argparse.Namespace) -> int:
 def cmd_sync(args: argparse.Namespace) -> int:
     from .scheduler import get_job_status, list_jobs
     from .sync import get_checkpoint, run_sync_batch
+    from .rules import active_rules, describe_rules
+
+    rules = active_rules() if args.sync_action == "run" else None
 
     conn = _setup_db(args.db)
     try:
@@ -510,7 +517,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
             config = load_live_config()
             batch = fetch_batch(config, cursor=args.cursor or "")
-            result = run_sync_batch(conn, batch, dry_run=args.dry_run)
+            result = run_sync_batch(conn, batch, dry_run=args.dry_run, rules=rules)
             payload = {
                 "source": result.source_name,
                 "cursor": result.cursor,
@@ -522,7 +529,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 "rejected": result.rejected,
                 "failed": result.failed,
             }
-            print(json.dumps(payload, indent=2) if args.json else "sync " + " ".join(f"{key}={value}" for key, value in payload.items()))
+            if args.json:
+                print(json.dumps({**payload, "rules": rules.summary()}, indent=2))
+            else:
+                print("sync " + " ".join(f"{key}={value}" for key, value in payload.items()))
+                print(describe_rules(rules.summary()))
             return 0 if result.success else 1
         else:
             _emit_error(args, "Usage: mpi sync {status|checkpoint|run}")
@@ -629,6 +640,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fixture corpus directory",
     )
 
+    rules = sub.add_parser("rules", help="Preview a local classification ruleset")
+    rp = rules.add_subparsers(dest="rules_action", required=True).add_parser("preview")
+    rp.add_argument("--file", required=True)
+    rp.add_argument("--folder", help="Exact folder path")
+    rp.add_argument("--limit", type=int, default=10, help="Sample size (1–100)")
+
     # sync
     syp = sub.add_parser("sync", help="Sync job status and checkpoint inspection")
     sya = syp.add_subparsers(dest="sync_action")
@@ -676,6 +693,25 @@ def main(argv: list[str] | None = None) -> int:
     _warn_if_ephemeral_db(args)
 
     try:
+        if args.command == "rules":
+            from .rules import describe_rules, preview
+
+            try:
+                report = preview(args.db, args.file, args.folder, args.limit)
+            except sqlite3.DatabaseError:
+                _emit_error(args, "rules preview requires an existing readable mail index")
+                return 2
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(f"Messages: {report['total']}  Eligibility changes: {report['eligibility_changes']}")
+                print(describe_rules(report["rules"]))
+                print(f"Excluded: {report['excluded']}")
+                for row in report["transitions"]:
+                    print(f"{row['old']} -> {row['new']}: {row['count']}")
+                for row in report["sample"]:
+                    print(f"{row['reference']}  {row['rule']}")
+            return 0
         if args.command == "search":
             return cmd_search(args)
         elif args.command == "history":

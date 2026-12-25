@@ -49,6 +49,9 @@ def classify_noise_suppression(message: dict[str, Any]) -> SuppressionDecision:
             reasons=("human-project-context",),
         )
 
+    # Trim for restrictive checks only. Whitespace must not turn a label
+    # into the explicit human project override above.
+    labels = {label.strip() for label in labels}
     if _has_explicit_review_signal(labels, flags):
         return _review_needed("explicit-importance-signal")
 

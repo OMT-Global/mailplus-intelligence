@@ -9,10 +9,13 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parseaddr
 from typing import Any
 
 from .index_writer import WriteResult, write_index_records
 from .ingest import IngestDecision, prepare_ingest
+from .rules import RuleSet
+from .rules import RULE_CODE
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ def run_sync_batch(
     batch: SyncBatch,
     *,
     dry_run: bool = False,
+    rules: RuleSet | None = None,
 ) -> SyncResult:
     """Process one sync batch against the index.
 
@@ -87,7 +91,7 @@ def run_sync_batch(
     is unchanged and drifted metadata is updated. Applied data and checkpoint
     advancement share one transaction and are rolled back together on failure.
     """
-    prepared = prepare_ingest(list(batch.messages))
+    prepared = prepare_ingest(list(batch.messages), rules=rules)
     planned = write_index_records(connection, prepared.records, dry_run=True)
     rejections = tuple(
         SyncRejection(
@@ -116,6 +120,8 @@ def run_sync_batch(
     connection.execute(f"SAVEPOINT {savepoint}")
     write_result = planned
     try:
+        # Snapshot rule inputs before the writer replaces sender and label links.
+        existing = _existing_rule_inputs(connection, prepared.records)
         write_result = write_index_records(
             connection,
             prepared.records,
@@ -135,7 +141,7 @@ def run_sync_batch(
                 checkpoint_advanced=False,
             )
 
-        _persist_ingest_decisions(connection, prepared.decisions)
+        _persist_ingest_decisions(connection, prepared.decisions, existing)
         _record_locator_history(connection, prepared.records)
         _update_checkpoint(connection, batch.source_name, batch.cursor)
     except Exception as exc:
@@ -228,12 +234,58 @@ def _update_checkpoint(
     )
 
 
+def _existing_rule_inputs(connection: sqlite3.Connection, records) -> dict[str, bool]:
+    """Existing locators mapped to whether their normalized rule inputs still agree."""
+    existing = {}
+    final = {record.locator_export_id: record for record in records}
+    for locator, record in final.items():
+        row = connection.execute(
+            "SELECT id FROM messages WHERE locator_export_id = ?", (locator,)
+        ).fetchone()
+        if row is None:
+            continue
+        senders = connection.execute(
+            "SELECT p.email FROM message_participants mp JOIN participants p ON p.id=mp.participant_id "
+            "WHERE mp.message_id=? AND mp.role='from'", (row[0],)
+        ).fetchall()
+        labels = connection.execute(
+            "SELECT l.name FROM message_labels ml JOIN labels l ON l.id=ml.label_id WHERE ml.message_id=?",
+            (row[0],),
+        )
+        sender = parseaddr(record.sender)[1].lower()
+        existing[locator] = (
+            bool(sender) and len(senders) == 1 and senders[0][0].strip().lower() == sender
+            and {label[0].strip().lower() for label in labels}
+            == {label.strip().lower() for label in record.labels}
+        )
+    return existing
+
+
 def _persist_ingest_decisions(
-    connection: sqlite3.Connection, decisions: tuple[IngestDecision, ...]
+    connection: sqlite3.Connection, decisions: tuple[IngestDecision, ...], existing: dict[str, bool]
 ) -> None:
     """Persist the one decision that downstream extraction must consume."""
 
-    for decision in decisions:
+    # The writer keeps the last record for a locator. An earlier row from
+    # this batch must never count as a decision from a previous sync.
+    final = {decision.locator_export_id: decision for decision in decisions}
+    for decision in final.values():
+        lane, eligible, codes = decision.lane, decision.extraction_eligible, decision.reason_codes
+        # Only the first ingest can introduce a personal rule. Preserve its
+        # version on replay unless the underlying classification has changed.
+        old = connection.execute(
+            "SELECT lane, reason_codes FROM ingest_decisions WHERE locator_export_id = ?",
+            (decision.locator_export_id,),
+        ).fetchone()
+        if old is None and decision.locator_export_id not in existing and decision.personal_rule:
+            lane, code = decision.personal_rule
+            eligible, codes = True, (*codes, code)
+        elif old and decision.suppression_action == "allow":
+            prior = old[1].split(",")
+            same_rule = decision.personal_rule == (old[0], prior[-1])
+            if (RULE_CODE.fullmatch(prior[-1]) and tuple(prior[:-1]) == codes
+                    and (existing.get(decision.locator_export_id) or same_rule)):
+                lane, eligible, codes = old[0], True, prior
         connection.execute(
             """
             INSERT INTO ingest_decisions (
@@ -256,11 +308,11 @@ def _persist_ingest_decisions(
             (
                 decision.locator_export_id,
                 decision.thread_key,
-                decision.lane,
+                lane,
                 decision.confidence,
                 decision.suppression_action,
-                int(decision.extraction_eligible),
-                ",".join(decision.reason_codes),
+                int(eligible),
+                ",".join(codes),
             ),
         )
 
@@ -289,6 +341,8 @@ def sync_from_fixture_corpus(
     connection: sqlite3.Connection,
     corpus_dir: str,
     source_name: str = "fixture-corpus",
+    *,
+    rules: RuleSet | None = None,
 ) -> SyncResult:
     """Convenience: sync all messages from a fixture corpus directory."""
     from .fixtures import load_metadata_fixture_corpus
@@ -299,4 +353,4 @@ def sync_from_fixture_corpus(
         cursor=f"fixture-v{corpus.version}",
         messages=corpus.messages,
     )
-    return run_sync_batch(connection, batch)
+    return run_sync_batch(connection, batch, rules=rules)

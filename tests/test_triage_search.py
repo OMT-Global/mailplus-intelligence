@@ -117,6 +117,17 @@ class TriageSearchTests(unittest.TestCase):
             observed.update(decision.reason_codes)
         self.assertEqual(observed, _REASON_CODES)
 
+    def test_personal_reason_after_noise_and_conflicting_ids(self):
+        known = "classification:no_rule_match"
+        rule = "personal:v999999:r999999"
+        for suffix, expected in ((rule, [known, rule]), (rule + "," + rule, [known, rule]),
+                                 (rule + ",personal:v1:r1", [known]), (rule + "x", [known])):
+            with self.subTest(suffix=suffix), self.conn:
+                raw = "unknown," * 1000 + known + "," + suffix
+                self.conn.execute("UPDATE ingest_decisions SET reason_codes = ?", (raw,))
+                row, = search_messages(self.conn, limit=1, explain=True)
+                self.assertEqual(row["ingest_decision"]["reason_codes"], expected)
+
     def test_explanation_excludes_free_text_and_duplicate_reasons(self):
         with self.conn:
             self.conn.execute(
