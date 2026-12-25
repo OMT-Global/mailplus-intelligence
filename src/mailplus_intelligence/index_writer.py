@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .classifier import LANE_RULES
@@ -722,6 +723,31 @@ _REASON_CODES = {
 } | {f"classification:{lane}_metadata_rule" for lane, _ in LANE_RULES}
 
 
+def _known_reasons(raw: str) -> list[str]:
+    """Scan all tokens, without copying an unbounded token or building a split list."""
+    limit = max(max(map(len, _REASON_CODES)), len("personal:v999999:r999999"))
+    personal = None
+    conflict = False
+    found = set()
+    start = 0
+    while start < len(raw):
+        end = raw.find(",", start)
+        if end == -1:
+            end = len(raw)
+        if end - start <= limit:
+            code = raw[start:end]
+            if code in _REASON_CODES:
+                found.add(code)
+            elif RULE_CODE.fullmatch(code):
+                conflict |= personal is not None and personal != code
+                personal = code
+        start = end + 1
+    # Ingest assigns one rule. Do not attribute a conflicting set to any one ID.
+    if personal and not conflict:
+        found.add(personal)
+    return sorted(found)
+
+
 def _pop_ingest_decision(row: dict) -> dict | None:
     decision = {field: row.pop(field) for field in _DECISION_FIELDS}
     if decision["lane"] is None:
@@ -729,8 +755,7 @@ def _pop_ingest_decision(row: dict) -> dict | None:
     if decision["lane"] not in SEARCH_LANES:
         decision["lane"] = "unknown"
     decision["extraction_eligible"] = bool(decision["extraction_eligible"])
-    codes = decision["reason_codes"].split(",", len(_REASON_CODES))
-    decision["reason_codes"] = sorted({code for code in codes if code in _REASON_CODES or RULE_CODE.fullmatch(code)})
+    decision["reason_codes"] = _known_reasons(decision["reason_codes"])
     return decision
 
 
@@ -775,7 +800,7 @@ def search_messages(
                 raise ValueError(f"{column} must be one of {', '.join(choices)}")
             clauses.append(f"d.{column} = ?")
             params.append(value)
-    if clauses or explain:
+    if explain or any(value is not None for value in (lane, suppression, source_state)):
         decision_join = "LEFT JOIN ingest_decisions d ON d.locator_export_id = m.locator_export_id"
     if explain:
         decision_columns = "".join(f", d.{field}" for field in _DECISION_FIELDS)
@@ -816,11 +841,23 @@ def search_messages(
     if thread_key:
         clauses.append("t.thread_key = ?")
         params.append(thread_key)
-    if cursor:
+    if cursor is not None:
+        error = "cursor must be '<sent_at>|<locator_export_id>'"
+        if not isinstance(cursor, str):
+            raise ValueError(error)
+        cursor_sent_at, _, cursor_locator = cursor.partition("|")
+        if not cursor_sent_at.strip() or not cursor_locator.strip():
+            raise ValueError(error)
         try:
-            cursor_sent_at, cursor_locator = cursor.split("|", 1)
-        except ValueError as exc:
-            raise ValueError("cursor must be '<sent_at>|<locator_export_id>'") from exc
+            datetime.fromisoformat(cursor_sent_at)
+        except ValueError:
+            # Historical imports can contain non-ISO dates. Only accept such a
+            # cursor if it is the exact stored pair, not an arbitrary sort key.
+            if not connection.execute(
+                "SELECT 1 FROM messages WHERE sent_at=? AND locator_export_id=?",
+                (cursor_sent_at, cursor_locator),
+            ).fetchone():
+                raise ValueError(error) from None
         clauses.append("(m.sent_at < ? OR (m.sent_at = ? AND m.locator_export_id > ?))")
         params.extend((cursor_sent_at, cursor_sent_at, cursor_locator))
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:

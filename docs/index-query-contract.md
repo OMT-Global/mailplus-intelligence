@@ -23,6 +23,12 @@ or folder plus attachment presence.
 
 ## Search by ingestion decision
 
+For a file-backed index, `mpi search` opens an existing database read-only.
+Each invocation reads one snapshot, including the labels and participants
+associated with each result. A new page starts a new snapshot. Search does
+not create or migrate the index. SQLite may still use WAL sidecars. A missing
+index or unavailable query schema is an error, not an empty result.
+
 Use `--explain` to see why sync selected a message for extraction, held it
 for review or suppressed it. For example, a project label can override a
 noise classification. These commands read the stored decision for each
@@ -52,6 +58,10 @@ With `--explain --json`, each row adds an `ingest_decision` object containing
 lanes display as `unknown`. A message without a decision has a null explanation
 and matches none of these three filters. Without `--explain` the result shape
 is unchanged.
+
+Search includes at most one distinct personal rule code per decision. If a
+stored row contains conflicting rule IDs, search omits those IDs rather than
+attributing the decision to one of them. Known built-in reasons still appear.
 
 ## Result Shape
 
