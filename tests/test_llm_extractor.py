@@ -95,7 +95,7 @@ class LLMExtractorCassetteTests(unittest.TestCase):
         )
         result = extract_with_llm(thread, self.messages, cassette=cassette)
         self.assertTrue(result.cassette_hit)
-        self.assertGreaterEqual(len(result.candidates), 1)
+        self.assertEqual(len(result.candidates), 1)
         self.assertEqual(result.candidates[0].provenance, "llm")
         self.assertEqual(result.candidates[0].summary, "Test summary.")
 
@@ -113,27 +113,26 @@ class LLMExtractorCassetteTests(unittest.TestCase):
                   "confidence": "medium", "review_status": "candidate"}]
             )
         result = extract_corpus_with_llm(self.threads, self.messages, cassette=cassette)
-        self.assertGreaterEqual(len(result.candidates), 1)
-        for c in result.candidates:
-            self.assertEqual(c.provenance, "llm")
+        # Only these fixture threads are eligible for extraction. A non-empty
+        # result alone would miss dropped, duplicated or misattributed summaries.
+        eligible = ("thread-a", "thread-forward", "thread-duplicate")
+        self.assertCountEqual(
+            [(c.source_thread_key, c.summary, c.provenance) for c in result.candidates],
+            [(key, f"Summary for {key}.", "llm") for key in eligible],
+        )
+        self.assertTrue(result.cassette_hit)
+        self.assertEqual(result.usage, LLMUsageStats())
 
     def test_invalid_json_response_falls_back_gracefully(self) -> None:
         thread = next(t for t in self.threads if t.thread_id)
         cassette = {thread.thread_id: "not valid json {{ }}"}
         result = extract_with_llm(thread, self.messages, cassette=cassette)
-        self.assertGreaterEqual(len(result.candidates), 1)
-        self.assertEqual(result.candidates[0].artifact_type, "thread_summary")
-
-    def test_usage_stats_accumulate_across_corpus(self) -> None:
-        cassette: dict[str, str] = {}
-        for t in self.threads:
-            cassette[t.thread_id] = json.dumps(
-                [{"artifact_type": "thread_summary", "summary": "S",
-                  "confidence": "low", "review_status": "candidate"}]
-            )
-        result = extract_corpus_with_llm(self.threads, self.messages, cassette=cassette)
-        # Cassette calls don't increment API token stats, but calls counter stays 0.
-        self.assertEqual(result.usage.calls, 0)
+        self.assertEqual(len(result.candidates), 1)
+        fallback = result.candidates[0]
+        self.assertEqual(fallback.artifact_type, "thread_summary")
+        self.assertEqual(fallback.summary, cassette[thread.thread_id])
+        self.assertEqual(fallback.confidence, "low")
+        self.assertEqual(fallback.review_status, "review_needed")
 
     def test_noise_threads_skipped(self) -> None:
         # Build a synthetic message in noise lane.
@@ -151,11 +150,9 @@ class LLMExtractorCassetteTests(unittest.TestCase):
                 "attachments": [],
             }
         ]
-        from mailplus_intelligence.threading import reconstruct_fixture_threads as rft
-
-        for thread in rft(messages):
-            result = extract_with_llm(thread, messages, cassette={})
-            self.assertEqual(result.candidates, [])
+        (thread,) = reconstruct_fixture_threads(messages)
+        result = extract_with_llm(thread, messages, cassette={})
+        self.assertEqual(result.candidates, [])
 
     def test_model_resolution_prefers_argument_then_environment(self) -> None:
         self.assertEqual(resolve_llm_model("claude-test"), "claude-test")
