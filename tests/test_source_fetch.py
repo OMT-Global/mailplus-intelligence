@@ -61,7 +61,7 @@ class SourceFetchTests(unittest.TestCase):
         with fetch_selected_source(self.request, self.backend) as source:
             minimized = source.minimized_text
             self.assertNotIn(SENTINEL, minimized)
-            self.assertNotIn(SENTINEL, minimized)
+            self.assertNotIn("never-store", minimized)
             self.assertNotIn("reset?", minimized)
             self.assertNotIn("Example Sender", minimized)
             self.assertNotIn("quoted history", minimized)
