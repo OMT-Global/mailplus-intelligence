@@ -154,11 +154,30 @@ def _runtime_configuration_errors() -> tuple[type[BaseException], ...]:
 
 # ── search ────────────────────────────────────────────────────────────────────
 
+@contextlib.contextmanager
+def _search_snapshot(database: str):
+    if database == ":memory:":
+        with contextlib.closing(_setup_db(database)) as conn:
+            yield conn
+        return
+
+    # Read the decision and its related metadata from the same commit.
+    uri = Path(database).resolve().as_uri() + "?mode=ro"
+    try:
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            yield conn
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(
+            "Cannot read the index. Check the database parent directory and use an existing, compatible --db."
+        ) from exc
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     from .index_writer import search_messages
 
-    conn = _setup_db(args.db)
-    try:
+    with _search_snapshot(args.db) as conn:
         results = search_messages(
             conn,
             sender=args.sender,
@@ -175,11 +194,13 @@ def cmd_search(args: argparse.Namespace) -> int:
             date_from=args.date_from,
             date_to=args.date_to,
             thread_key=args.thread,
+            lane=args.lane,
+            suppression=args.suppression,
+            source_state=args.source_state,
+            explain=args.explain,
             cursor=args.cursor,
             limit=args.limit,
         )
-    finally:
-        conn.close()
 
     if args.json:
         print(json.dumps(results, indent=2))
@@ -190,6 +211,17 @@ def cmd_search(args: argparse.Namespace) -> int:
         for row in results:
             print(f"{row.get('sent_at','?')}  {row.get('message_id','?')}  {row.get('subject','?')}")
             print(f"  locator: {row.get('locator_export_id','?')} / uid={row.get('locator_uid','?')}")
+            if args.explain:
+                decision = row["ingest_decision"]
+                if decision is None:
+                    print("  No stored ingest decision.")
+                    continue
+                print(
+                    f"  lane={decision['lane']} thread_confidence={decision['thread_confidence']} "
+                    f"suppression={decision['suppression_action']} source_state={decision['source_state']} "
+                    f"extraction_eligible={decision['extraction_eligible']}"
+                )
+                print(f"  reasons: {', '.join(decision['reason_codes']) or '(none recognized)'}")
     return 0
 
 
@@ -520,6 +552,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     from . import __version__
+    from .index_writer import SEARCH_LANES, SOURCE_STATES, SUPPRESSION_ACTIONS
 
     parser = argparse.ArgumentParser(
         prog="mpi",
@@ -546,6 +579,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--date-from", dest="date_from", help="Sent on or after (ISO 8601)")
     sp.add_argument("--date-to", dest="date_to", help="Sent on or before (ISO 8601)")
     sp.add_argument("--thread", help="Filter by thread key")
+    sp.add_argument("--lane", choices=SEARCH_LANES, help="Match the stored classification lane")
+    sp.add_argument("--suppression", choices=SUPPRESSION_ACTIONS, help="Match the stored suppression action")
+    sp.add_argument("--source-state", choices=SOURCE_STATES, help="Match the last recorded source state")
+    sp.add_argument("--explain", action="store_true", help="Show stored ingestion decisions and reason codes")
     sp.add_argument("--cursor", help="Continue after a result cursor")
     sp.add_argument("--limit", type=int, default=50)
 

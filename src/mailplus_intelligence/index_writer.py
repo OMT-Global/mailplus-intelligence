@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
+from .classifier import LANE_RULES
 from .mapper import AttachmentRecord
 
 if TYPE_CHECKING:
@@ -701,6 +703,53 @@ def _insert_attachments(
         )
 
 
+SEARCH_LANES = tuple(lane for lane, _ in LANE_RULES) + ("ignore_noise", "review_needed")
+SUPPRESSION_ACTIONS = ("allow", "suppress", "review_needed")
+SOURCE_STATES = ("present", "missing", "deleted")
+_DECISION_FIELDS = (
+    "lane", "thread_confidence", "suppression_action", "extraction_eligible",
+    "source_state", "reason_codes",
+)
+
+# Lane and reason codes are free-form TEXT in the database. Only surface known
+# lanes and rule identifiers, never arbitrary source or diagnostic text.
+_REASON_CODES = {
+    "classification:noise_suppression", "classification:no_rule_match",
+    "human-project-context", "project-operator-override", "explicit-importance-signal",
+    "list-header-with-digest-subject", "promotion-sender-or-subject",
+    "receipt-label-folder-or-subject", "automation-header-with-status-subject",
+    "routine-notice-subject", "no-reply-bulk-signal",
+} | {f"classification:{lane}_metadata_rule" for lane, _ in LANE_RULES}
+
+
+def _known_reasons(raw: str) -> list[str]:
+    """Scan all tokens, without copying an unbounded token or building a split list."""
+    limit = max(map(len, _REASON_CODES))
+    found = set()
+    start = 0
+    while start < len(raw):
+        end = raw.find(",", start)
+        if end == -1:
+            end = len(raw)
+        if end - start <= limit:
+            code = raw[start:end]
+            if code in _REASON_CODES:
+                found.add(code)
+        start = end + 1
+    return sorted(found)
+
+
+def _pop_ingest_decision(row: dict) -> dict | None:
+    decision = {field: row.pop(field) for field in _DECISION_FIELDS}
+    if decision["lane"] is None:
+        return None
+    if decision["lane"] not in SEARCH_LANES:
+        decision["lane"] = "unknown"
+    decision["extraction_eligible"] = bool(decision["extraction_eligible"])
+    decision["reason_codes"] = _known_reasons(decision["reason_codes"])
+    return decision
+
+
 def search_messages(
     connection: sqlite3.Connection,
     *,
@@ -718,6 +767,10 @@ def search_messages(
     date_from: str | None = None,
     date_to: str | None = None,
     thread_key: str | None = None,
+    lane: str | None = None,
+    suppression: str | None = None,
+    source_state: str | None = None,
+    explain: bool = False,
     cursor: str | None = None,
     limit: int = 50,
 ) -> list[dict]:
@@ -725,6 +778,23 @@ def search_messages(
 
     clauses: list[str] = []
     params: list[object] = []
+
+    decision_join = ""
+    decision_columns = ""
+    for column, value, choices in (
+        ("lane", lane, SEARCH_LANES),
+        ("suppression_action", suppression, SUPPRESSION_ACTIONS),
+        ("source_state", source_state, SOURCE_STATES),
+    ):
+        if value is not None:
+            if value not in choices:
+                raise ValueError(f"{column} must be one of {', '.join(choices)}")
+            clauses.append(f"d.{column} = ?")
+            params.append(value)
+    if explain or any(value is not None for value in (lane, suppression, source_state)):
+        decision_join = "LEFT JOIN ingest_decisions d ON d.locator_export_id = m.locator_export_id"
+    if explain:
+        decision_columns = "".join(f", d.{field}" for field in _DECISION_FIELDS)
 
     if sender:
         clauses.append("EXISTS (SELECT 1 FROM message_participants smp JOIN participants sp ON sp.id = smp.participant_id WHERE smp.message_id = m.id AND smp.role = 'from' AND sp.email LIKE ?)")
@@ -762,11 +832,23 @@ def search_messages(
     if thread_key:
         clauses.append("t.thread_key = ?")
         params.append(thread_key)
-    if cursor:
+    if cursor is not None:
+        error = "cursor must be '<sent_at>|<locator_export_id>'"
+        if not isinstance(cursor, str):
+            raise ValueError(error)
+        cursor_sent_at, _, cursor_locator = cursor.partition("|")
+        if not cursor_sent_at.strip() or not cursor_locator.strip():
+            raise ValueError(error)
         try:
-            cursor_sent_at, cursor_locator = cursor.split("|", 1)
-        except ValueError as exc:
-            raise ValueError("cursor must be '<sent_at>|<locator_export_id>'") from exc
+            datetime.fromisoformat(cursor_sent_at)
+        except ValueError:
+            # Historical imports can contain non-ISO dates. Only accept such a
+            # cursor if it is the exact stored pair, not an arbitrary sort key.
+            if not connection.execute(
+                "SELECT 1 FROM messages WHERE sent_at=? AND locator_export_id=?",
+                (cursor_sent_at, cursor_locator),
+            ).fetchone():
+                raise ValueError(error) from None
         clauses.append("(m.sent_at < ? OR (m.sent_at = ? AND m.locator_export_id > ?))")
         params.extend((cursor_sent_at, cursor_sent_at, cursor_locator))
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
@@ -794,10 +876,11 @@ def search_messages(
         SELECT DISTINCT m.message_id, m.subject, m.sent_at, m.has_attachments,
                m.locator_export_id, m.locator_uid,
                mb.account, mb.mailbox, mb.folder_path,
-               t.thread_key
+               t.thread_key{decision_columns}
         FROM messages m
         JOIN mailboxes mb ON mb.id = m.mailbox_id
         LEFT JOIN threads t ON t.id = m.thread_id
+        {decision_join}
         {attachment_join}
         {where}
         ORDER BY m.sent_at DESC, m.locator_export_id ASC
@@ -808,6 +891,8 @@ def search_messages(
     rows = connection.execute(sql, params).fetchall()
     results = [dict(row) for row in rows]
     for row in results:
+        if explain:
+            row["ingest_decision"] = _pop_ingest_decision(row)
         message_db_id = connection.execute("SELECT id FROM messages WHERE locator_export_id = ?", (row["locator_export_id"],)).fetchone()[0]
         row["participants"] = [dict(item) for item in connection.execute("SELECT mp.role, p.email FROM message_participants mp JOIN participants p ON p.id = mp.participant_id WHERE mp.message_id = ? ORDER BY mp.role, p.email", (message_db_id,)).fetchall()]
         row["labels"] = [item[0] for item in connection.execute("SELECT l.name FROM message_labels ml JOIN labels l ON l.id = ml.label_id WHERE ml.message_id = ? ORDER BY l.name", (message_db_id,)).fetchall()]
