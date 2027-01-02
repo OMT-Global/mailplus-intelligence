@@ -56,8 +56,25 @@ metadata when the target system allows it.
 
 1. Run extraction and review candidates in the promotion queue.
 2. Approve or correct only the artifacts that should become durable memory.
-3. Run the exporter in dry-run mode and inspect the manifest.
-4. Run the live exporter with an explicit target and rollback path.
+3. Check review eligibility with `mpi --db ./mpi.db export --preflight`.
+4. Resolve blockers, then run `mpi --db ./mpi.db export --output ./export-artifacts`
+   and inspect the local dry-run manifest. Live delivery remains disabled.
+
+Preflight reads one snapshot of an existing database. Add `--json` for automation.
+It checks every approved and corrected revision against its provenance and latest
+review. It reports `ready` and `blocked` totals and counts `rollback_needed` queue
+items separately. Rollbacks are excluded from export and do not block other items.
+The first 20 problems include an artifact ID, revision and reason
+(`incomplete_provenance`, `review_mismatch` or `missing_correction`), ordered by
+status, newest queue time and then ID. Invalid or sensitive IDs are redacted.
+Exit codes are 0 for no blockers, 1 for blocked revisions and 2 for input or
+database errors.
+
+Preflight neither creates nor migrates a database. SQLite may use its normal
+WAL and shared-memory sidecars. The check ignores `--output` and creates no
+artifacts, manifest or outbox entries. It does not verify destination files.
+Dry-run export rechecks every selected revision, including those beyond the
+interactive queue's first page, and writes local files and outbox records.
 
 The dry-run manifest includes the artifact revision, authorizing review event,
 outbox ID, idempotency key, and rollback note for reconciliation.

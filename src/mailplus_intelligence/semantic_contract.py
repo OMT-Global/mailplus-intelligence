@@ -179,6 +179,14 @@ class SemanticArtifact:
         }
 
 
+def display_artifact_id(value: str) -> str:
+    """Avoid echoing malformed or sensitive IDs from imported records."""
+
+    if isinstance(value, str) and _ARTIFACT_ID.fullmatch(value) and not _SENSITIVE_VALUE.search(value):
+        return value
+    return "<redacted>"
+
+
 def validate_semantic_artifact(artifact: Mapping[str, Any] | object) -> list[str]:
     """Return canonical semantic envelope validation errors."""
 

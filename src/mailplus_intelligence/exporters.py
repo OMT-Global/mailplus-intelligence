@@ -16,15 +16,56 @@ from .queue import (
     ReviewDecisionError,
     get_item,
     get_review_history,
+    iter_export_candidates,
     mark_outbox_exported,
     mark_outbox_failed,
     reserve_outbox,
 )
-from .semantic_contract import validate_semantic_artifact
+from .semantic_contract import display_artifact_id, validate_semantic_artifact
 
 
 class ExportEligibilityError(ValueError):
     """Raised when provenance or the latest review cannot authorize export."""
+
+    def __init__(self, message: str, *, reason: str = "ineligible"):
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class ExportPreflight:
+    ready: int
+    blocked: int
+    rollback_needed: int
+    problems: list[dict[str, str | int]]
+    preflight: bool = True
+
+
+PREFLIGHT_PROBLEM_LIMIT = 20
+
+
+def preflight_export(connection: sqlite3.Connection) -> ExportPreflight:
+    """Summarize a queue snapshot without rendering artifacts or reserving exports."""
+
+    rollback_needed = connection.execute(
+        "SELECT COUNT(*) FROM promotion_queue WHERE review_status = 'rollback_needed'"
+    ).fetchone()[0]
+    ready = blocked = 0
+    problems = []
+    for item in iter_export_candidates(connection):
+        try:
+            _validate_export_review(connection, item)
+        except ExportEligibilityError as exc:
+            blocked += 1
+            if len(problems) < PREFLIGHT_PROBLEM_LIMIT:
+                problems.append({
+                    "artifact_id": display_artifact_id(item.artifact_id),
+                    "revision": item.revision,
+                    "reason": exc.reason,
+                })
+        else:
+            ready += 1
+    return ExportPreflight(ready, blocked, rollback_needed, problems)
 
 
 @dataclass(frozen=True)
@@ -147,16 +188,23 @@ def _current_export_item(
             f"artifact {current.artifact_id} is not export eligible: {current.review_status}"
         )
 
+    _validate_export_review(connection, current)
+    return current
+
+
+def _validate_export_review(connection: sqlite3.Connection, current: QueueItem) -> None:
     errors = validate_semantic_artifact(current.semantic_dict())
     if errors:
         raise ExportEligibilityError(
-            f"artifact {current.artifact_id} has incomplete provenance: {'; '.join(errors)}"
+            f"artifact {current.artifact_id} has incomplete provenance: {'; '.join(errors)}",
+            reason="incomplete_provenance",
         )
 
     history = get_review_history(connection, current.artifact_id)
     latest = history[-1] if history else None
     if (
-        latest is None
+        not current.latest_review_event_id
+        or latest is None
         or latest.event_id != current.latest_review_event_id
         or latest.artifact_revision != current.revision
         or latest.new_status != current.review_status
@@ -166,13 +214,14 @@ def _current_export_item(
         or latest.occurred_at != current.decided_at
     ):
         raise ExportEligibilityError(
-            f"artifact {current.artifact_id} lacks a matching latest review decision"
+            f"artifact {current.artifact_id} lacks a matching latest review decision",
+            reason="review_mismatch",
         )
-    if current.review_status == "corrected" and not current.corrected_summary:
+    if current.review_status == "corrected" and not (current.corrected_summary or "").strip():
         raise ExportEligibilityError(
-            f"corrected artifact {current.artifact_id} has no correction"
+            f"corrected artifact {current.artifact_id} has no correction",
+            reason="missing_correction",
         )
-    return current
 
 
 def _build_artifact(item: QueueItem, summary: str) -> ExportArtifact:
