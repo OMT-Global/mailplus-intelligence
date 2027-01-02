@@ -11,6 +11,26 @@ Each invocation fetches one bounded page. To resume, pass the saved cursor with
 `--cursor`; the CLI does not automatically load it from the database. Fake-server
 coverage does not establish real MailPlus integration or production verification.
 
+## Check a connection before syncing
+
+The default `mpi doctor` runs offline. Only run the following diagnostic
+after obtaining permission to contact a controlled test mailbox. Supply
+configuration through the invoking process and keep the credentials private.
+
+```bash live-manual
+mpi doctor --probe-imap --json
+```
+
+The diagnostic checks configuration, certificate-verified TLS, login,
+read-only selection and access to flags and selected headers for at most
+one message. It uses a ten-second socket timeout and never opens the index.
+The first failure returns exit 1 and leaves subsequent checks `untested`.
+An empty mailbox reports `no_sample` for metadata and exits successfully.
+
+Record only the versioned `imap-probe-v1` result, package version and test
+date in the validation record. A successful sample verifies this connection
+only. End-to-end sync, replay and production readiness need separate evidence.
+
 ## Expected Configuration
 
 `src/mailplus_intelligence/live_adapter.py` reads these environment variables:
