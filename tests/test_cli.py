@@ -11,7 +11,8 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
-from mailplus_intelligence.cli import build_parser, main
+from mailplus_intelligence import __version__
+from mailplus_intelligence.cli import main
 from mailplus_intelligence.fixtures import load_metadata_fixture_corpus
 from mailplus_intelligence.index_writer import write_index_records
 from mailplus_intelligence.mapper import map_fixture_messages
@@ -30,14 +31,25 @@ def _make_populated_db(path: str) -> None:
 
 
 class CLIParserTests(unittest.TestCase):
-    def test_help_does_not_crash(self):
-        parser = build_parser()
-        self.assertIsNotNone(parser)
+    def test_help_lists_operator_commands_and_exits_successfully(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            main(["--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("usage: mpi", out.getvalue())
+        self.assertIn("search", out.getvalue())
+        self.assertIn("doctor", out.getvalue())
 
-    def test_doctor_subcommand_runs(self):
-        rc = main(["doctor"])
-        self.assertIn(rc, (0, 1))
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_doctor_reports_fixture_success_without_live_configuration(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["doctor"])
+        self.assertEqual(rc, 0)
+        self.assertIn("result: ok", out.getvalue())
+        self.assertIn("gated: live-configured", out.getvalue())
 
+    @mock.patch.dict(os.environ, {}, clear=True)
     def test_json_common_option_works_after_doctor(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -46,8 +58,11 @@ class CLIParserTests(unittest.TestCase):
         self.assertTrue(json.loads(out.getvalue())["ok"])
 
     def test_search_subcommand_no_results_memory_db(self):
-        rc = main(["--db", ":memory:", "search", "--keyword", "Atlas"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["--db", ":memory:", "search", "--keyword", "Atlas"])
         self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().strip(), "No results.")
 
     @mock.patch.dict(os.environ, {}, clear=True)
     def test_live_sync_requires_explicit_configuration_without_network_access(self):
@@ -70,20 +85,14 @@ class CLIParserTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(json.loads(err.getvalue())["ok"])
 
-    def test_version_option_prints_package_version(self):
-        parser = build_parser()
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as raised:
-            parser.parse_args(["--version"])
-        self.assertEqual(raised.exception.code, 0)
-        self.assertIn("mpi ", buf.getvalue())
-
-    def test_version_common_option_works_after_subcommand(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as raised:
-            main(["doctor", "--version"])
-        self.assertEqual(raised.exception.code, 0)
-        self.assertIn("mpi ", buf.getvalue())
+    def test_version_prints_package_version_standalone_and_after_subcommand(self):
+        for args in (["--version"], ["doctor", "--version"]):
+            with self.subTest(args=args):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+                    main(args)
+                self.assertEqual(raised.exception.code, 0)
+                self.assertEqual(out.getvalue().strip(), f"mpi {__version__}")
 
     def test_memory_db_warning_is_actionable(self):
         err = io.StringIO()
