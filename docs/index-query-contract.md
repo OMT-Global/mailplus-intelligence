@@ -21,6 +21,44 @@ The first contract should support:
 Inputs should be composable where practical, for example sender plus date range
 or folder plus attachment presence.
 
+## Search by ingestion decision
+
+For a file-backed index, `mpi search` opens an existing database read-only.
+Each invocation reads one snapshot, including the labels and participants
+associated with each result. A new page starts a new snapshot. Search does
+not create or migrate the index. SQLite may still use WAL sidecars. A missing
+index or unavailable query schema is an error, not an empty result.
+
+Use `--explain` to see why sync selected a message for extraction, held it
+for review or suppressed it. For example, a project label can override a
+noise classification. These commands read the stored decision for each
+locator without running the classifier or contacting MailPlus.
+
+```bash
+mpi --db ./mpi.db search --lane project --suppression allow --source-state present --explain
+mpi --db ./mpi.db search --suppression suppress --explain --json
+```
+
+Combine any of the following exact filters with existing metadata filters.
+They apply before pagination. Keep the same filters when passing `--cursor`.
+
+| Option | Accepted values |
+| --- | --- |
+| `--lane` | `vip`, `legal`, `travel`, `financial`, `project`, `admin`, `ignore_noise`, `review_needed` |
+| `--suppression` | `allow`, `suppress`, `review_needed` |
+| `--source-state` | `present`, `missing`, `deleted` |
+
+Sync currently records `present`. The other states match only if already
+recorded. Absence from a sync page never implies deletion. Extraction
+eligibility describes the decision made at ingestion.
+
+With `--explain --json`, each row adds an `ingest_decision` object containing
+`lane`, `thread_confidence`, `suppression_action`, `extraction_eligible`,
+`source_state` and a list of distinct known `reason_codes`. Unrecognized
+lanes display as `unknown`. A message without a decision has a null explanation
+and matches none of these three filters. Without `--explain` the result shape
+is unchanged.
+
 ## Result Shape
 
 Each result should include:
