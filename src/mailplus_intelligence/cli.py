@@ -530,6 +530,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    contact = sub.add_parser("contact", help="Recall local correspondence")
+    brief = contact.add_subparsers(required=True).add_parser("brief", help="Prepare a contact brief")
+    brief.add_argument("address")
+    brief.add_argument("--alias", action="append", default=[], help="Another exact contact address")
+    brief.add_argument("--me", action="append", default=[], help="Operator address for direction")
+    brief.add_argument("--date-from", help="First UTC date (inclusive)")
+    brief.add_argument("--date-to", help="Last UTC date (inclusive)")
+    brief.add_argument("--limit", type=int, default=10, help="Maximum entries per list (1–100)")
+
     # search
     sp = sub.add_parser("search", help="Search indexed messages")
     sp.add_argument("--sender", help="Filter by sender email substring")
@@ -655,6 +664,19 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_doctor(args)
         elif args.command == "sync":
             return cmd_sync(args)
+        elif args.command == "contact":
+            from .contact import contact_brief, format_brief
+
+            if args.db == ":memory:":
+                raise ValueError("contact brief requires an existing index (--db)")
+            uri = Path(args.db).absolute().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("BEGIN")
+                report = contact_brief(conn, args.address, aliases=args.alias, me=args.me,
+                                       date_from=args.date_from, date_to=args.date_to, limit=args.limit)
+            print(json.dumps(report, indent=2) if args.json else format_brief(report))
+            return 0
         else:
             if args.json:
                 _emit_error(args, "a command is required")
