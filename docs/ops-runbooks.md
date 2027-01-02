@@ -65,7 +65,7 @@ cursor for repair and replay.
 | Mode | When to use | Behavior |
 |------|-------------|----------|
 | Fixture replay | Local setup or regression testing | Replays the synthetic corpus idempotently from the beginning |
-| Live incremental | Future recurring runs | `contract-only`; no live transport currently consumes a checkpoint cursor |
+| Live incremental | Approved manual catch-up | Read-only IMAPS with explicit `--cursor` and optional `--max-pages`, tested against a fake server |
 
 The following SQL is a manual recovery operation, not part of the executable
 fixture smoke. Back up the database and obtain operator approval before clearing
@@ -80,8 +80,7 @@ DELETE FROM sync_checkpoints WHERE source_name = 'your-source';
 ## 4. Checkpoint resume and replay
 
 Fixture mode records a checkpoint for inspection but replays the bounded corpus
-from the beginning. A real cursor-resuming live loop is not implemented. If a
-fixture run is interrupted:
+from the beginning. If a fixture run is interrupted:
 
 1. The `sync_checkpoints` row retains the last successful cursor.
 2. Inspect `rejections` and `write_errors`; correct the source record without
@@ -114,11 +113,14 @@ export MAILPLUS_TOKEN
 The runtime reads only the invoking process environment; it does not load
 configuration files automatically. Once the variables are present,
 `live-configured` reports `ok`. Reachability, authentication, and sync capability
-remain `gated` until a real read-only transport and explicit probes exist.
+remain `gated` in doctor because it does not contact the mailbox.
 
-The live adapter (`src/mailplus_intelligence/live_adapter.py`, planned in issue
-#106) must pass the same interface contracts as the fixture backend before being
-enabled.
+With operator approval, use `mpi sync run --db mailplus.db --max-pages 3` to
+process up to three pages from the beginning. On interruption, inspect
+`mpi sync checkpoint --db mailplus.db --source imap:INBOX` for the configured
+mailbox and pass its saved cursor explicitly to the next run. Never resume from
+a failed page’s fetched cursor. See the [recovery guide](integration/live-mailplus-adapter.md#bounded-catch-up-and-recovery)
+for dry runs, UIDVALIDITY changes and partial failures.
 
 ---
 

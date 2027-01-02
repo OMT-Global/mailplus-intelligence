@@ -82,9 +82,10 @@ dry-run exporters, scheduler locks, CLI inspection, and `mpi doctor`.
 
 ### Read-only IMAPS ingestion
 
-`mpi sync run` implements credential-gated ingestion of one bounded page of
-headers and flags from a mailbox selected read-only. Resume requires an explicit
-`--cursor`; the command does not automatically load the saved checkpoint.
+`mpi sync run` reads headers and flags from a credential-gated mailbox selected
+read-only. It fetches one page by default. Use `--max-pages 3` for up to three
+pages, each with its own atomic checkpoint. Resume a later invocation by passing
+the saved checkpoint explicitly with `--cursor`.
 Existing fake-server tests cover the adapter boundary, including UIDVALIDITY
 invalidation and authentication failure. Real MailPlus integration and
 production operation remain unverified. See [the live MailPlus adapter guide](docs/integration/live-mailplus-adapter.md)

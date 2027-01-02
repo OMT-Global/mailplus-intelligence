@@ -38,8 +38,9 @@ No live MailPlus capability is currently `integrated` or
 
 The IMAPS adapter and `mpi sync run` are implemented. Existing tests use an
 injected fake IMAP client to verify read-only header fetching, flags,
-UIDVALIDITY cursors, invalidation, and authentication failure. Each CLI
-invocation fetches one bounded page, and resume requires an explicit `--cursor`.
+UIDVALIDITY cursors, invalidation, and authentication failure. The CLI fetches
+one page by default or up to ten with `--max-pages`. Resuming between
+invocations requires an explicit `--cursor`.
 This evidence does not establish `integrated` or `production-verified` status;
 see the [adapter contract](integration/live-mailplus-adapter.md).
 
