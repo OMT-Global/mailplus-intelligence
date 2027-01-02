@@ -238,8 +238,43 @@ def cmd_thread(args: argparse.Namespace) -> int:
 
 # ── queue ─────────────────────────────────────────────────────────────────────
 
+def cmd_queue_digest(args: argparse.Namespace) -> int:
+    from .queue import get_review_digest
+
+    # Keep both queries on one snapshot without bootstrapping an on-disk database.
+    try:
+        if args.db == ":memory:":
+            conn = _setup_db(args.db)
+        else:
+            conn = sqlite3.connect(Path(args.db).resolve().as_uri() + "?mode=ro", uri=True)
+            conn.row_factory = sqlite3.Row
+        with contextlib.closing(conn):
+            conn.execute("BEGIN")
+            digest = get_review_digest(conn, artifact_type=args.type, limit=args.limit)
+    except sqlite3.DatabaseError:
+        _emit_error(args, "queue digest requires a readable review database (--db)")
+        return 2
+
+    if args.json:
+        print(json.dumps(digest, indent=2))
+    else:
+        print(f"Outstanding reviews: {digest['total']} (showing {len(digest['items'])})")
+        for label, counts in (("Status", digest["by_status"]), ("Type", digest["by_type"])):
+            if counts:
+                print(label + ": " + "  ".join(f"{name}={n}" for name, n in counts.items()))
+        for item in digest["items"]:
+            print(
+                f"[{item['review_status']}] {item['artifact_id']}  r{item['revision']}  "
+                f"{item['artifact_type']}  {item['queued_at']}"
+            )
+    return 0
+
+
 def cmd_queue(args: argparse.Namespace) -> int:
     from .queue import decide, get_item, get_queue, get_review_history
+
+    if args.queue_action == "digest":
+        return cmd_queue_digest(args)
 
     conn = _setup_db(args.db)
     try:
@@ -331,7 +366,7 @@ def cmd_queue(args: argparse.Namespace) -> int:
                         f"{event.new_status} by {event.reviewer_identity} at {event.occurred_at}"
                     )
         else:
-            _emit_error(args, "Usage: mpi queue {list|inspect|history|approve|reject|defer|rollback|correct}")
+            _emit_error(args, "Usage: mpi queue {list|digest|inspect|history|approve|reject|defer|rollback|correct}")
             return 1
     finally:
         conn.close()
@@ -558,8 +593,13 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("thread_id", help="Thread key")
 
     # queue
+    from .semantic_contract import ALLOWED_TYPES
+
     qp = sub.add_parser("queue", help="Review promotion queue")
     qa = qp.add_subparsers(dest="queue_action")
+    digest = qa.add_parser("digest", help="Count outstanding reviews and list the next items to inspect")
+    digest.add_argument("--type", choices=sorted(ALLOWED_TYPES), help="Count and show only this artifact type")
+    digest.add_argument("--limit", type=int, default=10, help="Items to show (1–100, default 10)")
     ql = qa.add_parser("list", help="List queue items")
     ql.add_argument("--status", help="Filter by review_status")
     ql.add_argument("--type", help="Filter by artifact_type")

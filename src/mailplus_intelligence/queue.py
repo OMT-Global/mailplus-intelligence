@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from .semantic_contract import MAX_SUMMARY_CHARS, SemanticArtifact
+from .semantic_contract import MAX_SUMMARY_CHARS, SemanticArtifact, display_artifact_id
 
 
 REVIEW_STATES = frozenset(
@@ -366,6 +366,50 @@ def get_item(connection: sqlite3.Connection, artifact_id: str) -> QueueItem | No
         "SELECT * FROM promotion_queue WHERE artifact_id = ?", (artifact_id,)
     ).fetchone()
     return None if row is None else _queue_item(row)
+
+
+def get_review_digest(
+    connection: sqlite3.Connection, *, artifact_type: str | None = None, limit: int = 10
+) -> dict[str, Any]:
+    """Count all outstanding work and return only the next IDs to inspect."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("digest limit must be between 1 and 100")
+
+    pending = """
+        FROM promotion_queue
+        WHERE review_status IN ('rollback_needed', 'review_needed', 'candidate', 'deferred')
+          AND (:kind IS NULL OR artifact_type = :kind)
+    """
+    params = {"kind": artifact_type, "limit": limit}
+    by_status = dict.fromkeys(("rollback_needed", "review_needed", "candidate", "deferred"), 0)
+    by_type: dict[str, int] = {}
+    for status, kind, count in connection.execute(
+        f"SELECT review_status, artifact_type, COUNT(*) {pending} GROUP BY review_status, artifact_type",
+        params,
+    ):
+        by_status[status] += count
+        by_type[kind] = by_type.get(kind, 0) + count
+
+    rows = connection.execute(
+        f"""
+        SELECT artifact_id, revision, artifact_type, review_status, queued_at
+        {pending}
+        ORDER BY CASE review_status
+                   WHEN 'rollback_needed' THEN 1
+                   WHEN 'review_needed' THEN 2
+                   WHEN 'candidate' THEN 3
+                   WHEN 'deferred' THEN 4
+                 END, julianday(queued_at), queued_at, artifact_id
+        LIMIT :limit
+        """,
+        params,
+    )
+    return {
+        "total": sum(by_status.values()),
+        "by_status": by_status,
+        "by_type": by_type,
+        "items": [dict(row, artifact_id=display_artifact_id(row["artifact_id"])) for row in rows],
+    }
 
 
 def get_review_history(connection: sqlite3.Connection, artifact_id: str) -> list[ReviewEvent]:
