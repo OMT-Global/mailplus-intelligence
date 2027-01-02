@@ -382,6 +382,48 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_extract(args: argparse.Namespace) -> int:
+    from .extractor import extract_indexed_thread
+    from .queue import enqueue_indexed_thread
+    from .sqlite import connect_sqlite
+
+    database = Path(args.db)
+    if not database.is_file():
+        raise ValueError("extract requires an existing local index via --db")
+    try:
+        if args.enqueue:
+            with contextlib.closing(connect_sqlite(database)) as conn:
+                candidates, queued = enqueue_indexed_thread(conn, args.thread)
+        else:
+            uri = database.resolve().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                candidates = extract_indexed_thread(conn, args.thread)
+            queued = 0
+    except sqlite3.DatabaseError:
+        _emit_error(args, "extraction failed, check the local index and review queue")
+        return 2
+
+    if args.json:
+        print(json.dumps({
+            "preview": not args.enqueue,
+            "queued": queued,
+            "unchanged": len(candidates) - queued if args.enqueue else 0,
+            "candidates": [item.to_dict() for item in candidates],
+        }, indent=2))
+    else:
+        if not candidates:
+            print("No eligible messages in this thread.")
+        for item in candidates:
+            print(f"[{item.artifact_type}] {item.artifact_id}  {item.summary}")
+            print(f"  evidence: {', '.join(item.evidence_refs)}")
+        if args.enqueue:
+            print(f"Queued {queued}, unchanged {len(candidates) - queued}.")
+        else:
+            print("Preview only. Use --enqueue to submit for review.")
+    return 0
+
+
 # ── seed ──────────────────────────────────────────────────────────────────────
 
 def cmd_seed(args: argparse.Namespace) -> int:
@@ -583,6 +625,10 @@ def build_parser() -> argparse.ArgumentParser:
     ep = sub.add_parser("export", help="Dry-run export of approved candidates")
     ep.add_argument("--output", default="./export-artifacts", help="Output directory")
 
+    xp = sub.add_parser("extract", allow_abbrev=False, help="Preview candidates from indexed metadata")
+    xp.add_argument("--thread", required=True, help="Exact indexed thread key")
+    xp.add_argument("--enqueue", action="store_true", help="Submit candidates for review atomically")
+
     # seed
     seedp = sub.add_parser("seed", help="Seed a local DB from fixture metadata")
     seedp.add_argument(
@@ -649,6 +695,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_queue(args)
         elif args.command == "export":
             return cmd_export(args)
+        elif args.command == "extract":
+            return cmd_extract(args)
         elif args.command == "seed":
             return cmd_seed(args)
         elif args.command == "doctor":

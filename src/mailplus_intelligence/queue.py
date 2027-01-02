@@ -9,7 +9,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -151,39 +151,69 @@ def enqueue_candidate(connection: sqlite3.Connection, artifact: dict[str, Any] |
     """Validate and add an immutable semantic artifact to the review queue."""
 
     envelope = SemanticArtifact.from_value(artifact)
+    with _owned_transaction(connection, "enqueue candidate"):
+        _insert_candidate(connection, envelope)
+    return envelope.artifact_id
+
+
+def enqueue_indexed_thread(
+    connection: sqlite3.Connection, thread_key: str,
+) -> tuple[list[SemanticArtifact], int]:
+    """Select and commit all new artifacts from one consistent index snapshot."""
+    from .extractor import extract_indexed_thread
+
+    inserted = 0
+    with _owned_transaction(connection, "enqueue indexed thread"):
+        candidates = extract_indexed_thread(connection, thread_key)
+        for index, candidate in enumerate(candidates):
+            existing = get_item(connection, candidate.artifact_id)
+            if existing is None:
+                _insert_candidate(connection, candidate)
+                inserted += 1
+                continue
+            # Ignore the regeneration time. Compare immutable fields only, so
+            # a prior review remains intact even when its status has changed.
+            original = replace(candidate, created_at=existing.created_at)
+            if existing.semantic_dict() != original.to_dict():
+                raise ReviewDecisionError(
+                    f"candidate conflict for {candidate.artifact_id}: "
+                    "stored evidence or content differs, no changes saved"
+                )
+            candidates[index] = original
+    return candidates, inserted
+
+
+def _insert_candidate(connection: sqlite3.Connection, envelope: SemanticArtifact) -> None:
     value = envelope.to_dict()
     queued_at = _utc_now()
-
-    with _owned_transaction(connection, "enqueue candidate"):
-        connection.execute(
-            """
-            INSERT INTO promotion_queue (
-              artifact_id, artifact_type, source_message_ids, source_locators,
-              evidence_refs, source_thread_key, summary, confidence, provenance,
-              extractor_version, model_version, rule_version, artifact_created_at,
-              initial_review_status, review_status, revision, queued_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-            """,
-            (
-                value["artifact_id"],
-                value["artifact_type"],
-                _json(value["source_message_ids"]),
-                _json(value["source_locators"]),
-                _json(value["evidence_refs"]),
-                value["source_thread_key"],
-                value["summary"],
-                value["confidence"],
-                value["provenance"],
-                value["extractor_version"],
-                value["model_version"],
-                value["rule_version"],
-                value["created_at"],
-                value["review_status"],
-                value["review_status"],
-                queued_at,
-            ),
-        )
-    return envelope.artifact_id
+    connection.execute(
+        """
+        INSERT INTO promotion_queue (
+          artifact_id, artifact_type, source_message_ids, source_locators,
+          evidence_refs, source_thread_key, summary, confidence, provenance,
+          extractor_version, model_version, rule_version, artifact_created_at,
+          initial_review_status, review_status, revision, queued_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        """,
+        (
+            value["artifact_id"],
+            value["artifact_type"],
+            _json(value["source_message_ids"]),
+            _json(value["source_locators"]),
+            _json(value["evidence_refs"]),
+            value["source_thread_key"],
+            value["summary"],
+            value["confidence"],
+            value["provenance"],
+            value["extractor_version"],
+            value["model_version"],
+            value["rule_version"],
+            value["created_at"],
+            value["review_status"],
+            value["review_status"],
+            queued_at,
+        ),
+    )
 
 
 def decide(
